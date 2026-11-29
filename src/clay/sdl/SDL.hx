@@ -636,6 +636,15 @@ class SDL {
     }
 
     /**
+     * macOS: gives a window that stays on top (`SDL_WINDOW_ALWAYS_ON_TOP`) its
+     * level again. AppKit gives a window the level of its parent each time
+     * it is shown as its child.
+     */
+    extern inline public static function refreshWindowLevel(window:SDLWindowPointer):Void {
+        SDL_Extern.windowShownMac(window, false);
+    }
+
+    /**
      * Test support: the state of the title bar read back from AppKit, like
      * `style=1 fullSize=1 transparent=1 titleHidden=1 close=12,10 spacing=20`
      * (`close`: left and top of the close button from the top left corner
@@ -1036,6 +1045,123 @@ class SDL {
 
     extern inline public static function setDpiChangeHandlerBypass(bypass:Bool):Void {
         SDL_Extern.setDpiChangeHandlerBypass(bypass);
+    }
+
+    /**
+     * Opens one more window than the main one, hidden (see `showWindow`).
+     * `flags` are the flags every window of the app has (`SDL_WINDOW_OPENGL`,
+     * `SDL_WINDOW_RESIZABLE`...); the ones of a tool window are given apart:
+     * `utility` (`SDL_WINDOW_UTILITY`), `alwaysOnTop`
+     * (`SDL_WINDOW_ALWAYS_ON_TOP`), `focusable` false
+     * (`SDL_WINDOW_NOT_FOCUSABLE`), `transparent` (`SDL_WINDOW_TRANSPARENT`).
+     * `x` and `y` both 0: the place the system gives. `parent` (or null):
+     * the window this one stays above, given to SDL at creation (as
+     * `SDL_SetWindowParent` gives it after).
+     */
+    extern inline public static function createExtraWindow(title:String, x:Int, y:Int, width:Int, height:Int, flags:UInt32, utility:Bool, alwaysOnTop:Bool, focusable:Bool, transparent:Bool, parent:SDLWindowPointer):SDLWindowPointer {
+        return SDL_Extern.createExtraWindow(title, x, y, width, height, flags, utility, alwaysOnTop, focusable, transparent, parent);
+    }
+
+    /** Destroys a window opened with `createExtraWindow` (never the main window). */
+    extern inline public static function destroyExtraWindow(window:SDLWindowPointer):Void {
+        SDL_Extern.destroyExtraWindow(window);
+    }
+
+    /** `SDL_SetWindowParent`: `window` stays above `parent` (null: no parent). */
+    extern inline public static function setWindowParent(window:SDLWindowPointer, parent:SDLWindowPointer):Bool {
+        return SDL_Extern.setWindowParent(window, parent);
+    }
+
+    /**
+     * `SDL_ShowWindow`. `activate` false: the window does not take the
+     * keyboard (`SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN` off for this call).
+     */
+    extern inline public static function showWindow(window:SDLWindowPointer, activate:Bool):Bool {
+        return SDL_Extern.showWindow(window, activate);
+    }
+
+    extern inline public static function hideWindow(window:SDLWindowPointer):Bool {
+        return SDL_Extern.hideWindow(window);
+    }
+
+    extern inline public static function setWindowPosition(window:SDLWindowPointer, x:Int, y:Int):Bool {
+        return SDL_Extern.setWindowPosition(window, x, y);
+    }
+
+    extern inline public static function setWindowSize(window:SDLWindowPointer, width:Int, height:Int):Bool {
+        return SDL_Extern.setWindowSize(window, width, height);
+    }
+
+    extern inline public static function setWindowMinimumSize(window:SDLWindowPointer, width:Int, height:Int):Bool {
+        return SDL_Extern.setWindowMinimumSize(window, width, height);
+    }
+
+    extern inline public static function syncWindow(window:SDLWindowPointer):Bool {
+        return SDL_Extern.syncWindow(window);
+    }
+
+    /** The state of a window as SDL knows it right now: `WINDOW_STATE_*` bits. */
+    extern inline public static function windowState(window:SDLWindowPointer):Int {
+        return SDL_Extern.windowState(window);
+    }
+
+    public static inline var WINDOW_STATE_HIDDEN:Int = 1;
+    public static inline var WINDOW_STATE_MINIMIZED:Int = 2;
+    public static inline var WINDOW_STATE_MAXIMIZED:Int = 4;
+    public static inline var WINDOW_STATE_FOCUSED:Int = 8;
+    public static inline var WINDOW_STATE_FULLSCREEN:Int = 16;
+    public static inline var WINDOW_STATE_OCCLUDED:Int = 32;
+
+    /**
+     * `SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE`: false turns it off (SDL no
+     * longer sends `SDL_EVENT_QUIT` when the last window shown asks to
+     * close), true puts back what it was.
+     */
+    extern inline public static function setQuitOnLastWindowClose(enabled:Bool):Void {
+        SDL_Extern.setQuitOnLastWindowClose(enabled);
+    }
+
+    /** What `SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE` says, or said before it was turned off. */
+    extern inline public static function quitOnLastWindowCloseWanted():Bool {
+        return SDL_Extern.quitOnLastWindowCloseWanted();
+    }
+
+    /**
+     * `SDL_GetGlobalMouseState`: writes the position of the pointer on the
+     * desktop into `result[0]` and `result[1]` (which must exist).
+     */
+    extern inline public static function getGlobalMouseState(result:Array<Float>):Void {
+        SDL_Extern.getGlobalMouseState(result);
+    }
+
+    /**
+     * `SDL_CaptureMouse`: the window that has the mouse keeps getting its
+     * events while the pointer is outside of every window of the app.
+     */
+    extern inline public static function captureMouse(enabled:Bool):Bool {
+        return SDL_Extern.captureMouse(enabled);
+    }
+
+    /**
+     * Appends to `result`, for each display (`SDL_GetDisplays`), `x, y,
+     * width, height` of its usable bounds (`SDL_GetDisplayUsableBounds`)
+     * then its content scale (`SDL_GetDisplayContentScale`). Returns the
+     * number of displays.
+     */
+    extern inline public static function getDisplays(result:Array<Float>):Int {
+        return SDL_Extern.getDisplays(result);
+    }
+
+    /**
+     * The id of the window in front at a point of the desktop, among the
+     * SDL window ids of `candidates`: 0 when none of them is there, -1 when
+     * the system does not tell which window is in front (X11, Wayland).
+     * macOS: `+[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:]`.
+     * Windows: `WindowFromPoint`, then the windows of the desktop front to
+     * back (untested: written without a Windows machine).
+     */
+    extern inline public static function windowIdAtGlobalPoint(x:Float, y:Float, candidates:Array<Int>):Int {
+        return SDL_Extern.windowIdAtGlobalPoint(x, y, candidates);
     }
 
     extern inline public static function GL_SetAttribute(attr:Int, value:Int):Bool {
@@ -1840,6 +1966,9 @@ class SDL {
     @:native('::linc::sdl::windowTitleBarDescribe')
     static function windowTitleBarDescribe(window:SDLWindowPointer):String;
 
+    @:native('::linc::sdl::windowShownMac')
+    static function windowShownMac(window:SDLWindowPointer, orderFront:Bool):Void;
+
     @:native('::linc::sdl::windowOcclusionVisible')
     static function windowOcclusionVisible(window:SDLWindowPointer):Int;
 
@@ -2006,6 +2135,54 @@ class SDL {
 
     @:native('::linc::sdl::setDpiChangeHandlerBypass')
     static function setDpiChangeHandlerBypass(bypass:Bool):Void;
+
+    @:native('::linc::sdl::createExtraWindow')
+    static function createExtraWindow(title:String, x:Int, y:Int, width:Int, height:Int, flags:UInt32, utility:Bool, alwaysOnTop:Bool, focusable:Bool, transparent:Bool, parent:SDLWindowPointer):SDLWindowPointer;
+
+    @:native('::linc::sdl::destroyExtraWindow')
+    static function destroyExtraWindow(window:SDLWindowPointer):Void;
+
+    @:native('::linc::sdl::setWindowParent')
+    static function setWindowParent(window:SDLWindowPointer, parent:SDLWindowPointer):Bool;
+
+    @:native('::linc::sdl::showWindow')
+    static function showWindow(window:SDLWindowPointer, activate:Bool):Bool;
+
+    @:native('::linc::sdl::hideWindow')
+    static function hideWindow(window:SDLWindowPointer):Bool;
+
+    @:native('::linc::sdl::setWindowPosition')
+    static function setWindowPosition(window:SDLWindowPointer, x:Int, y:Int):Bool;
+
+    @:native('::linc::sdl::setWindowSize')
+    static function setWindowSize(window:SDLWindowPointer, width:Int, height:Int):Bool;
+
+    @:native('::linc::sdl::setWindowMinimumSize')
+    static function setWindowMinimumSize(window:SDLWindowPointer, width:Int, height:Int):Bool;
+
+    @:native('::linc::sdl::syncWindow')
+    static function syncWindow(window:SDLWindowPointer):Bool;
+
+    @:native('::linc::sdl::windowState')
+    static function windowState(window:SDLWindowPointer):Int;
+
+    @:native('::linc::sdl::setQuitOnLastWindowClose')
+    static function setQuitOnLastWindowClose(enabled:Bool):Void;
+
+    @:native('::linc::sdl::quitOnLastWindowCloseWanted')
+    static function quitOnLastWindowCloseWanted():Bool;
+
+    @:native('::linc::sdl::getGlobalMouseState')
+    static function getGlobalMouseState(result:Array<Float>):Void;
+
+    @:native('::linc::sdl::captureMouse')
+    static function captureMouse(enabled:Bool):Bool;
+
+    @:native('::linc::sdl::getDisplays')
+    static function getDisplays(result:Array<Float>):Int;
+
+    @:native('::linc::sdl::windowIdAtGlobalPoint')
+    static function windowIdAtGlobalPoint(x:Float, y:Float, candidates:Array<Int>):Int;
 
     @:native('::linc::sdl::GL_SetAttribute')
     static function GL_SetAttribute(attr:Int, value:Int):Bool;

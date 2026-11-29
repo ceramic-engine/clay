@@ -326,6 +326,27 @@ class WindowConfig {
     /** disables input arriving at/from this window. default: false */
     var noInput:Bool = false;
 
+    /** a window opened with `runtime.createWindow` that is a tool of another one: not in the
+        task bar, not in the list of windows of the app. Ignored for the main window. default: false */
+    var utility:Bool = false;
+
+    /** a window opened with `runtime.createWindow` that stays above the others. Ignored for the
+        main window. default: false */
+    var alwaysOnTop:Bool = false;
+
+    /** a window opened with `runtime.createWindow` that takes the keyboard when it is clicked or
+        shown (false: it never does, as the image that follows a drag). Ignored for the main
+        window. default: true */
+    var focusable:Bool = true;
+
+    /** a window opened with `runtime.createWindow` whose ground shows what is behind it where
+        nothing opaque is drawn. Ignored for the main window. default: false */
+    var transparent:Bool = false;
+
+    /** the window a window opened with `runtime.createWindow` belongs to (it stays above it),
+        or -1 for none. Ignored for the main window. default: -1 */
+    var parentWindowId:Int = -1;
+
     /** Time in seconds to sleep when in the background.
         Setting this to zero disables the behavior.
         This has no effect on the web target,

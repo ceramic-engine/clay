@@ -213,7 +213,7 @@ class SDLRuntime extends clay.base.BaseRuntime {
 
     override function ready() {
 
-        createWindow();
+        createMainWindow();
 
         #if (clay_dwm_flush && windows)
         initDwmFlush();
@@ -430,7 +430,7 @@ class SDLRuntime extends clay.base.BaseRuntime {
 
     }
 
-    function createWindow() {
+    function createMainWindow() {
 
         Log.debug('SDL / create window');
 
@@ -511,6 +511,7 @@ class SDLRuntime extends clay.base.BaseRuntime {
         applyWindowResizeBorder();
 
         var windowId:Int = SDL.getWindowID(window);
+        mainSdlWindowId = windowId;
 
         Log.debug('SDL / created window with id: $windowId');
         Log.debug('SDL / creating render context...');
@@ -2194,6 +2195,9 @@ class SDLRuntime extends clay.base.BaseRuntime {
 
             #if ((mac || ios || tvos) && gles_angle)
             if (maxDrawablesDirty || appliedMaxDrawables != app.config.render.maxDrawables) applyMaxDrawables();
+            #if (mac && !(ios || tvos))
+            if (extraWindows.length > 0) applyExtraWindowsMaxDrawables();
+            #end
             #end
 
             #if clay_wait_drawable_first
@@ -2231,6 +2235,12 @@ class SDLRuntime extends clay.base.BaseRuntime {
                 if (e.type == SDL.SDL_EVENT_QUIT) {
                     app.emitQuit();
                 }
+                #if ((mac || windows || linux) && !(ios || tvos || android))
+                else if (extraWindows.length > 0 && e.type == SDL.SDL_EVENT_WINDOW_CLOSE_REQUESTED && Std.int(e.windowID) == mainSdlWindowId) {
+                    // SDL no longer sends the quit event itself (see `createWindow`)
+                    if (quitOnMainWindowClose && SDL.quitOnLastWindowCloseWanted()) app.emitQuit();
+                }
+                #end
                 else if (e.type == SDL.SDL_EVENT_SYSTEM_THEME_CHANGED) {
                     handleSystemThemeChange();
                 }
@@ -2308,7 +2318,12 @@ class SDLRuntime extends clay.base.BaseRuntime {
                 if (!mobileInBackground.load()) {
                 #end
                     if (doUpdate && !skipped) {
+                        #if ((mac || windows || linux) && !(ios || tvos || android))
+                        // The windows made current during the frame, then the main one
+                        if (extraWindows.length == 0 && !swapIntervalDirty || presentExtraWindows()) windowSwap();
+                        #else
                         windowSwap();
+                        #end
                         if (showWindowAfterFrame) showWindow();
                         #if clay_wait_drawable_first
                         swapped = true;
@@ -2318,6 +2333,11 @@ class SDLRuntime extends clay.base.BaseRuntime {
                 }
                 #end
             }
+
+            #if ((mac || windows || linux) && !(ios || tvos || android))
+            // Nothing was presented: the next frame still starts with the main window current
+            if (doUpdate && extraWindows.length > 0) endExtraWindowsFrame();
+            #end
 
             #if (mac && !ios)
             if (debugResize && doUpdate && Timestamp.now() < debugResizeUntil) {
@@ -2353,6 +2373,1087 @@ class SDLRuntime extends clay.base.BaseRuntime {
         }
 
     }
+
+/// More windows than the main one
+
+    /** The id SDL gave to the main window (the `windowId` of its events). */
+    var mainSdlWindowId:Int = 0;
+
+    override public function mainWindowId():Int {
+
+        return mainSdlWindowId;
+
+    }
+
+    /**
+     * While other windows are open, a request to close the main window
+     * quits the app, as closing its only window does. An app whose windows
+     * are equals (each one a document) turns this off: the request is then
+     * only told (`CLOSE` with the id of the main window), and the app hides
+     * the main window or quits by itself.
+     */
+    public var quitOnMainWindowClose:Bool = true;
+
+    /**
+     * The SDL window behind a window id (the main window, or a window opened with
+     * `createWindow`), or null when there is no such window. For the calls of SDL that take
+     * a window (`SDL.startTextInput`, `SDL.setTextInputArea`...).
+     */
+    public function sdlWindowOf(windowId:Int):SDLWindowPointer {
+
+        if (windowId == mainSdlWindowId) return window;
+        #if ((mac || windows || linux) && !(ios || tvos || android))
+        final extra = extraWindowOf(windowId);
+        if (extra != null) return extra.window;
+        #end
+        return null;
+
+    }
+
+    #if ((mac || windows || linux) && !(ios || tvos || android))
+
+    /** The windows opened with `createWindow`, in the order they were opened. */
+    var extraWindows:Array<SDLExtraWindow> = [];
+
+    /**
+     * True from the first `createWindow`: the events then carry ids that are not the one of
+     * the main window. Stays true once every other window is closed, as the queue can still
+     * hold events of a window that was destroyed.
+     */
+    var multiWindowUsed:Bool = false;
+
+    /** The window the GL context is current on when it is not the main one. */
+    var currentExtraWindow:SDLExtraWindow = null;
+
+    /**
+     * The swap interval of the main window has to be set again: the interval of another
+     * window was set since (on some systems the interval belongs to the context, on others
+     * to the drawable), or the last other window was closed.
+     */
+    var swapIntervalDirty:Bool = false;
+
+    /** Counts the focus changes: the window with the highest `focusOrder` got the focus last. */
+    var focusCounter:Int = 0;
+
+    var mainFocusOrder:Int = 0;
+
+    var windowIdCandidates:Array<Int> = [];
+
+    function extraWindowOf(windowId:Int):SDLExtraWindow {
+
+        for (i in 0...extraWindows.length) {
+            final extra = extraWindows[i];
+            if (extra.id == windowId) return extra;
+        }
+        return null;
+
+    }
+
+    function extraWindowWithParent(parentId:Int):SDLExtraWindow {
+
+        for (i in 0...extraWindows.length) {
+            final extra = extraWindows[i];
+            if (extra.parentId == parentId) return extra;
+        }
+        return null;
+
+    }
+
+    override public function supportsMultipleWindows():Bool {
+
+        return true;
+
+    }
+
+    override public function windowExists(windowId:Int):Bool {
+
+        return windowId == mainSdlWindowId || extraWindowOf(windowId) != null;
+
+    }
+
+    override public function windowIds():Array<Int> {
+
+        final ids = [mainSdlWindowId];
+        for (extra in extraWindows) ids.push(extra.id);
+        return ids;
+
+    }
+
+    /**
+     * Opens one more window. It gets no GL context of its own: the context of the main
+     * window is made current on it when the app draws to it (`makeWindowCurrent`), so the
+     * textures, shaders and buffers of the app are the same in every window.
+     */
+    override public function createWindow(config:WindowConfig):Int {
+
+        if (window == null || gl.isNull()) {
+            return -1;
+        }
+
+        var parent:SDLWindowPointer = null;
+        if (config.parentWindowId != -1) {
+            parent = sdlWindowOf(config.parentWindowId);
+            if (parent == null) {
+                Log.warning('SDL / create window: no parent window with id ${config.parentWindowId}');
+            }
+        }
+
+        // Same flags as the main window. The GL attributes set for the main window are
+        // still the ones SDL uses, so the new window gets the same pixel format, which is
+        // what lets the one context draw to both.
+        var flags:UInt32 = SDL.SDL_WINDOW_OPENGL | SDL.SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        if (config.resizable) flags |= SDL.SDL_WINDOW_RESIZABLE;
+        if (config.borderless) flags |= SDL.SDL_WINDOW_BORDERLESS;
+
+        var createWidth:Int = config.width;
+        var createHeight:Int = config.height;
+        if (windowCoordsArePixels #if clay_no_display_scale && SDL.getCurrentVideoDriver() == 'windows' #end) {
+            // Window coordinates are pixels: the size asked (logical) is scaled with the
+            // scale of the display of the parent, or of the primary display
+            var contentScale:Float = parent != null ? SDL.getWindowDisplayScale(parent) : SDL.getDisplayContentScale(SDL.getPrimaryDisplay());
+            if (contentScale <= 0) contentScale = 1.0;
+            createWidth = Math.round(config.width * contentScale);
+            createHeight = Math.round(config.height * contentScale);
+        }
+
+        // Created hidden: shown below, once it is set up
+        final sdlWindow = SDL.createExtraWindow(
+            config.title != null ? config.title : 'clay app',
+            config.x, config.y,
+            createWidth, createHeight,
+            flags,
+            config.utility, config.alwaysOnTop, config.focusable, config.transparent,
+            parent
+        );
+
+        if (sdlWindow == null) {
+            Log.warning('SDL / failed to create window: ${SDL.getError()}');
+            return -1;
+        }
+
+        final extra = new SDLExtraWindow();
+        extra.window = sdlWindow;
+        extra.id = SDL.getWindowID(sdlWindow);
+        extra.resizable = config.resizable;
+        extra.borderless = config.borderless;
+        extra.borderlessShadow = config.borderlessShadow;
+        extra.focusable = config.focusable;
+        extra.utility = config.utility;
+        extra.alwaysOnTop = config.alwaysOnTop;
+        extra.parentId = parent != null ? config.parentWindowId : -1;
+        extra.titleBarStyle = config.titleBarStyle;
+        extra.titleBarButtonsX = config.titleBarButtonsX;
+        extra.titleBarButtonsY = config.titleBarButtonsY;
+        extra.minW = config.minWidth > 0 ? config.minWidth : 0;
+        extra.minH = config.minHeight > 0 ? config.minHeight : 0;
+
+        if (extraWindows.length == 0) {
+            // SDL quits the app when the last window that is shown asks to close. From now
+            // on a close request is only told to the app, which decides (see the loop for
+            // the main window)
+            SDL.setQuitOnLastWindowClose(false);
+        }
+        multiWindowUsed = true;
+        extraWindows.push(extra);
+
+        if (extra.minW > 0 || extra.minH > 0) {
+            applyExtraWindowMinimumSize(extra);
+        }
+
+        #if mac
+        if (extra.titleBarStyle != 0) {
+            SDL.setWindowTitleBarStyle(sdlWindow, extra.titleBarStyle, extra.titleBarButtonsX, extra.titleBarButtonsY);
+        }
+        #end
+
+        #if !clay_no_display_scale
+        if (windowCoordsArePixels) {
+            // The window may be on a display with another scale than the one guessed above
+            resizeSdlWindowToLogicalSize(sdlWindow, config.width, config.height);
+        }
+        // Keep the logical window size when its DPI changes (windows only)
+        SDL.installDpiChangeHandler(sdlWindow);
+        #end
+
+        #if windows
+        if (extra.borderless && extra.borderlessShadow) {
+            SDL.setWindowBorderlessShadow(sdlWindow, true);
+        }
+        #end
+        applyExtraWindowResizeBorder(extra);
+
+        updateExtraWindowMetrics(extra);
+        SDL.getWindowPosition(sdlWindow, _sdlPoint);
+        extra.posX = _sdlPoint.x;
+        extra.posY = _sdlPoint.y;
+
+        Log.debug('SDL / created window with id: ${extra.id} x=${extra.posX} y=${extra.posY} pixels=${extra.w}x${extra.h} pixelDensity=${extra.pixelDensity}');
+
+        if (!config.startsHidden) {
+            showExtraWindow(extra);
+        }
+
+        return extra.id;
+
+    }
+
+    override public function destroyWindow(windowId:Int):Void {
+
+        final extra = extraWindowOf(windowId);
+        if (extra == null) return;
+
+        // SDL destroys the windows a window is the parent of along with it: they are
+        // closed here first, so that what is kept for them is dropped as well
+        var child = extraWindowWithParent(windowId);
+        while (child != null) {
+            destroyWindow(child.id);
+            child = extraWindowWithParent(windowId);
+        }
+
+        if (currentExtraWindow == extra) {
+            // SDL unbinds the GL context when the window it is current on is destroyed
+            currentExtraWindow = null;
+            SDL.GL_MakeCurrent(window, gl);
+            swapIntervalDirty = true;
+        }
+
+        extraWindows.remove(extra);
+        SDL.destroyExtraWindow(extra.window);
+        extra.window = null;
+
+        if (extraWindows.length == 0) {
+            // Back to an app with its main window only
+            SDL.setQuitOnLastWindowClose(true);
+            // The swap interval of the main window is set again at the end of the frame
+            swapIntervalDirty = true;
+        }
+        syncAppVisibility();
+
+    }
+
+    /**
+     * What is drawn to the default framebuffer now goes to this window. Nothing is
+     * presented here: the windows made current during a frame are presented at its end
+     * (`presentExtraWindows`), after which the main window is current again.
+     */
+    override public function makeWindowCurrent(windowId:Int):Void {
+
+        if (windowId == mainSdlWindowId) {
+            if (currentExtraWindow != null) {
+                currentExtraWindow = null;
+                SDL.GL_MakeCurrent(window, gl);
+            }
+            return;
+        }
+
+        final extra = extraWindowOf(windowId);
+        if (extra == null) return;
+
+        extra.drawn = true;
+        if (currentExtraWindow != extra) {
+            currentExtraWindow = extra;
+            SDL.GL_MakeCurrent(extra.window, gl);
+        }
+
+    }
+
+    override public function currentWindowId():Int {
+
+        return currentExtraWindow != null ? currentExtraWindow.id : mainSdlWindowId;
+
+    }
+
+    /**
+     * End of a frame that is presented: presents the other windows that were made current
+     * during the frame, then makes the main window current again. Returns whether the main
+     * window is to be presented as well (by the caller, the way it always was).
+     *
+     * Blocking swaps add up: with the swap interval of the app on every window, each
+     * window waits for its own vertical sync and the frame rate is divided by the number
+     * of windows. So one window paces the frame, with the swap interval the app asked for,
+     * and the others are presented without waiting (interval 0). The pacing window is the
+     * main window when it is shown, else the first other window that is shown and was
+     * drawn. A window that is hidden or minimized is not presented at all (presenting a
+     * minimized window slows every window down).
+     */
+    function presentExtraWindows():Bool {
+
+        final interval:Int = app.config.render.vsync ? 1 : 0;
+
+        // A main window about to be shown after this frame (`showWindowAfterNextFrame`)
+        // needs its frame
+        final mainShown = showWindowAfterFrame || (SDL.windowState(window) & (SDL.WINDOW_STATE_HIDDEN | SDL.WINDOW_STATE_MINIMIZED)) == 0;
+
+        var pacing:SDLExtraWindow = null;
+        var presentedOne = false;
+        for (i in 0...extraWindows.length) {
+            final extra = extraWindows[i];
+            if (!extra.drawn) continue;
+            extra.drawn = false;
+            if ((SDL.windowState(extra.window) & (SDL.WINDOW_STATE_HIDDEN | SDL.WINDOW_STATE_MINIMIZED)) != 0) continue;
+            if (!mainShown && pacing == null) pacing = extra;
+
+            SDL.GL_MakeCurrent(extra.window, gl);
+            // After the context is made current: the interval is the one of what is current
+            SDL.GL_SetSwapInterval(extra == pacing ? interval : 0);
+            swapSdlWindow(extra.window);
+            presentedOne = true;
+        }
+
+        if (presentedOne || currentExtraWindow != null) {
+            currentExtraWindow = null;
+            SDL.GL_MakeCurrent(window, gl);
+        }
+        if (presentedOne || swapIntervalDirty) {
+            swapIntervalDirty = false;
+            SDL.GL_SetSwapInterval(pacing == null ? interval : 0);
+        }
+
+        // While another window paces the frame, a main window that is hidden or minimized
+        // is not presented either. Without such a window it is presented as it always was.
+        return pacing == null;
+
+    }
+
+    /** End of a frame, presented or not: the next one starts with the main window current. */
+    function endExtraWindowsFrame():Void {
+
+        for (i in 0...extraWindows.length) {
+            extraWindows[i].drawn = false;
+        }
+        if (currentExtraWindow != null) {
+            currentExtraWindow = null;
+            SDL.GL_MakeCurrent(window, gl);
+        }
+
+    }
+
+    function swapSdlWindow(sdlWindow:SDLWindowPointer):Void {
+
+        // Like `windowSwap`: the swap can block in the driver without reaching a GC safe point
+        cpp.vm.Gc.enterGCFreeZone();
+        SDL.GL_SwapWindow(sdlWindow);
+        cpp.vm.Gc.exitGCFreeZone();
+
+    }
+
+    #if (mac && gles_angle)
+    /** Sets the drawable count of the Metal layers of the other windows (see `applyMaxDrawables`). */
+    function applyExtraWindowsMaxDrawables():Void {
+
+        final count = app.config.render.maxDrawables;
+        for (i in 0...extraWindows.length) {
+            final extra = extraWindows[i];
+            if (!extra.maxDrawablesDirty && extra.appliedMaxDrawables == count) continue;
+            extra.maxDrawablesDirty = false;
+            extra.appliedMaxDrawables = count;
+            if (count > 0) SDL.setWindowMaxDrawables(extra.window, count);
+        }
+
+    }
+    #end
+
+    /** Shows a window opened with `createWindow`. Hidden test windows (`clay_sdl_headless`) are never shown. */
+    function showExtraWindow(extra:SDLExtraWindow):Void {
+
+        #if !clay_sdl_headless
+        // A window that is not focusable is shown without taking the keyboard from the
+        // window that has it
+        SDL.showWindow(extra.window, extra.focusable);
+        extra.hidden = false;
+        syncAppVisibility();
+        #end
+
+    }
+
+    /** Size in pixels and pixel density of a window opened with `createWindow`, from SDL. */
+    function updateExtraWindowMetrics(extra:SDLExtraWindow):Void {
+
+        SDL.getWindowSizeInPixels(extra.window, _sdlSize);
+        extra.w = _sdlSize.w;
+        extra.h = _sdlSize.h;
+        var density:Float = SDL.getWindowPixelDensity(extra.window);
+        extra.pixelDensity = density > 0 ? density : 1.0;
+
+    }
+
+    /** Like `windowDevicePixelRatio`, for any SDL window. */
+    function sdlWindowDevicePixelRatio(sdlWindow:SDLWindowPointer):Float {
+
+        #if clay_no_display_scale
+        var scale:Float = SDL.getWindowPixelDensity(sdlWindow);
+        #else
+        var scale:Float = SDL.getWindowDisplayScale(sdlWindow);
+        #end
+        return scale > 0 ? scale : 1.0;
+
+    }
+
+    /** Like `windowDesktopScale`, for any SDL window. */
+    function sdlWindowDesktopScale(sdlWindow:SDLWindowPointer):Float {
+
+        #if clay_no_display_scale
+        return 1.0;
+        #else
+        return windowCoordsArePixels ? sdlWindowDevicePixelRatio(sdlWindow) : 1.0;
+        #end
+
+    }
+
+    /** Like `resizeWindowToLogicalSize`, for any SDL window. */
+    function resizeSdlWindowToLogicalSize(sdlWindow:SDLWindowPointer, width:Int, height:Int):Bool {
+
+        var scale = sdlWindowDevicePixelRatio(sdlWindow);
+        var density:Float = SDL.getWindowPixelDensity(sdlWindow);
+        if (density <= 0) {
+            density = 1.0;
+        }
+        var targetWidth = Math.round(width * scale / density);
+        var targetHeight = Math.round(height * scale / density);
+
+        SDL.getWindowSize(sdlWindow, _sdlSize);
+        if (_sdlSize.w != targetWidth || _sdlSize.h != targetHeight) {
+            SDL.setDpiChangeHandlerBypass(true);
+            SDL.setWindowSize(sdlWindow, targetWidth, targetHeight);
+            SDL.syncWindow(sdlWindow);
+            SDL.setDpiChangeHandlerBypass(false);
+            return true;
+        }
+
+        return false;
+
+    }
+
+    function applyExtraWindowMinimumSize(extra:SDLExtraWindow):Void {
+
+        // Logical units to window coordinates, like `applyWindowMinimumSize`
+        var scale = sdlWindowDevicePixelRatio(extra.window);
+        var density:Float = SDL.getWindowPixelDensity(extra.window);
+        if (density <= 0) {
+            density = 1.0;
+        }
+        SDL.setWindowMinimumSize(extra.window, Math.round(extra.minW * scale / density), Math.round(extra.minH * scale / density));
+
+    }
+
+    /** Like `applyWindowResizeBorder`, for a window opened with `createWindow`. */
+    function applyExtraWindowResizeBorder(extra:SDLExtraWindow):Void {
+
+        #if (windows || linux)
+        SDL.setWindowResizeBorder(extra.window, extra.borderless && extra.resizable ? RESIZE_BORDER * sdlWindowDesktopScale(extra.window) : 0);
+        #end
+
+    }
+
+    /** Like `applyWindowHitRegions`, for a window opened with `createWindow`. */
+    function applyExtraWindowHitRegions(extra:SDLExtraWindow):Void {
+
+        final scale = sdlWindowDesktopScale(extra.window);
+        if (scale == 1.0) {
+            SDL.setWindowHitRegions(extra.window, extra.hitRegions);
+            return;
+        }
+        final regions = extra.hitRegions;
+        final scaled:Array<Float> = [];
+        var i = 0;
+        while (i + 4 < regions.length) {
+            scaled.push(regions[i] * scale);
+            scaled.push(regions[i + 1] * scale);
+            scaled.push(regions[i + 2] * scale);
+            scaled.push(regions[i + 3] * scale);
+            scaled.push(regions[i + 4]);
+            i += 5;
+        }
+        SDL.setWindowHitRegions(extra.window, scaled);
+
+    }
+
+    /** Ratio from SDL window coordinates to pixels, for the window with this id. */
+    function pixelDensityOf(windowId:Int):Float {
+
+        if (windowId != mainSdlWindowId) {
+            final extra = extraWindowOf(windowId);
+            if (extra != null) return extra.pixelDensity;
+        }
+        return pixelDensity;
+
+    }
+
+    /**
+     * Clay follows the visibility of the main window to slow the loop down, or put it to
+     * sleep, while the app is not seen. With more windows the app is seen as long as one of
+     * them is: clay is told whether another window than the main one is on screen. Called
+     * after each window event of such a window, and when one is shown, hidden or closed.
+     */
+    function syncAppVisibility():Void {
+
+        var otherVisible = false;
+        for (i in 0...extraWindows.length) {
+            final extra = extraWindows[i];
+            if (!extra.hidden && !extra.minimized && !extra.occluded) {
+                otherVisible = true;
+                break;
+            }
+        }
+        app.otherWindowVisible = otherVisible;
+        final visible = otherVisible || (!app.windowHidden && !app.windowMinimized && !app.windowOccluded);
+        if (visible != app.windowVisible) {
+            app.windowVisible = visible;
+            app.throttle.visibilityChanged(visible);
+        }
+
+    }
+
+    /**
+     * A window event of a window opened with `createWindow`: it updates what is kept for
+     * that window, never what is kept for the main one, and is given to the app with the
+     * id of its window.
+     */
+    function handleExtraWindowEvent(extra:SDLExtraWindow, e:SDLEvent):Void {
+
+        var data1 = e.windowData1;
+        var data2 = e.windowData2;
+        final timestamp = e.timestamp.toInt() / 1000.0;
+
+        var type:WindowEventType = UNKNOWN;
+        switch e.type {
+
+            case SDL.SDL_EVENT_WINDOW_SHOWN:
+                type = SHOWN;
+                extra.hidden = false;
+                #if mac
+                // SDL shows the window again with its parent: AppKit then gives it the
+                // level of the parent
+                if (extra.alwaysOnTop) SDL.refreshWindowLevel(extra.window);
+                #end
+
+            case SDL.SDL_EVENT_WINDOW_HIDDEN:
+                type = HIDDEN;
+                extra.hidden = true;
+
+            case SDL.SDL_EVENT_WINDOW_EXPOSED:
+                type = EXPOSED;
+                extra.occluded = false;
+
+            case SDL.SDL_EVENT_WINDOW_OCCLUDED:
+                type = OCCLUDED;
+                extra.occluded = true;
+
+            case SDL.SDL_EVENT_WINDOW_MOVED:
+                type = MOVED;
+                extra.posX = data1;
+                extra.posY = data2;
+
+            case SDL.SDL_EVENT_WINDOW_MINIMIZED:
+                type = MINIMIZED;
+                extra.minimized = true;
+
+            case SDL.SDL_EVENT_WINDOW_MAXIMIZED:
+                type = MAXIMIZED;
+                checkExtraWindowFullscreenState(extra, timestamp);
+
+            case SDL.SDL_EVENT_WINDOW_RESTORED:
+                type = RESTORED;
+                extra.minimized = false;
+                checkExtraWindowFullscreenState(extra, timestamp);
+
+            case SDL.SDL_EVENT_WINDOW_ENTER_FULLSCREEN | SDL.SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+                checkExtraWindowFullscreenState(extra, timestamp);
+
+            case SDL.SDL_EVENT_WINDOW_MOUSE_ENTER:
+                type = ENTER;
+
+            case SDL.SDL_EVENT_WINDOW_MOUSE_LEAVE:
+                type = LEAVE;
+
+            case SDL.SDL_EVENT_WINDOW_FOCUS_GAINED:
+                type = FOCUS_GAINED;
+                extra.focused = true;
+                extra.focusOrder = ++focusCounter;
+                // A window that gets the focus is on screen
+                extra.occluded = false;
+
+            case SDL.SDL_EVENT_WINDOW_FOCUS_LOST:
+                type = FOCUS_LOST;
+                extra.focused = false;
+
+            case SDL.SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                // Only told to the app, which closes the window (`destroyWindow`) or not
+                type = CLOSE;
+
+            case SDL.SDL_EVENT_WINDOW_RESIZED:
+                type = RESIZED;
+                // Event data is in window coordinates, use the actual size in pixels instead
+                updateExtraWindowMetrics(extra);
+                data1 = extra.w;
+                data2 = extra.h;
+
+            case SDL.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+                type = SIZE_CHANGED;
+                updateExtraWindowMetrics(extra);
+                data1 = extra.w;
+                data2 = extra.h;
+
+            case SDL.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+                updateExtraWindowMetrics(extra);
+                if (windowCoordsArePixels) {
+                    // The minimum size, the hit regions and the resize edges are kept in logical units
+                    if (extra.minW > 0 || extra.minH > 0) applyExtraWindowMinimumSize(extra);
+                    if (extra.hitRegions.length > 0) applyExtraWindowHitRegions(extra);
+                    applyExtraWindowResizeBorder(extra);
+                }
+
+            case _:
+
+        }
+
+        #if (mac && gles_angle)
+        final sdlType:Int = e.type;
+        if (sdlType != SDL.SDL_EVENT_WINDOW_MOVED
+            && sdlType != SDL.SDL_EVENT_WINDOW_MOUSE_ENTER
+            && sdlType != SDL.SDL_EVENT_WINDOW_MOUSE_LEAVE
+            && sdlType != SDL.SDL_EVENT_WINDOW_HIT_TEST) {
+            // The Metal layer may be created again when the window changes
+            extra.maxDrawablesDirty = true;
+        }
+        #end
+
+        if (type != UNKNOWN) {
+            emitExtraWindowEvent(type, timestamp, extra.id, data1, data2);
+        }
+
+    }
+
+    /**
+     * Gives a window event of another window than the main one to the app. Not through
+     * `Clay.emitWindowEvent`: what it keeps (hidden, minimized, occluded, the audio
+     * suspended while minimized) is about the main window. The focus is the one of the
+     * app, whichever window has it: SDL tells the window that loses it before the one that
+     * gets it, so the last event says whether the app has it.
+     */
+    function emitExtraWindowEvent(type:WindowEventType, timestamp:Float, windowId:Int, x:Int, y:Int):Void {
+
+        switch type {
+            case FOCUS_GAINED:
+                app.throttle.focusChanged(true);
+                app.windowInBackground = false;
+            case FOCUS_LOST:
+                app.throttle.focusChanged(false);
+                app.windowInBackground = true;
+            case _:
+        }
+        app.throttle.markActive();
+        app.events.windowEvent(type, timestamp, windowId, x, y);
+
+    }
+
+    function checkExtraWindowFullscreenState(extra:SDLExtraWindow, timestamp:Float):Void {
+
+        #if mac
+        var isFullscreen = SDL.isWindowInFullscreenSpace(extra.window) || extra.sdlFullscreen;
+        #else
+        var isFullscreen = extra.sdlFullscreen;
+        #end
+
+        if (isFullscreen != extra.fullscreen) {
+            extra.fullscreen = isFullscreen;
+            emitExtraWindowEvent(isFullscreen ? ENTER_FULLSCREEN : EXIT_FULLSCREEN, timestamp, extra.id, 0, 0);
+        }
+
+    }
+
+/// More windows than the main one: the functions that take the id of a window
+
+    override public function windowWidthOf(windowId:Int):Int {
+
+        final extra = extraWindowOf(windowId);
+        return extra != null ? extra.w : windowW;
+
+    }
+
+    override public function windowHeightOf(windowId:Int):Int {
+
+        final extra = extraWindowOf(windowId);
+        return extra != null ? extra.h : windowH;
+
+    }
+
+    override public function windowDevicePixelRatioOf(windowId:Int):Float {
+
+        final extra = extraWindowOf(windowId);
+        return extra != null ? sdlWindowDevicePixelRatio(extra.window) : windowDevicePixelRatio();
+
+    }
+
+    override public function windowPositionOf(windowId:Int, result:Array<Int>):Bool {
+
+        while (result.length < 2) result.push(0);
+        final extra = extraWindowOf(windowId);
+        if (extra != null) {
+            result[0] = extra.posX;
+            result[1] = extra.posY;
+            return true;
+        }
+        if (windowId != mainSdlWindowId || window == null) return false;
+        result[0] = windowPosX;
+        result[1] = windowPosY;
+        return true;
+
+    }
+
+    override public function setWindowPositionOf(windowId:Int, x:Int, y:Int):Bool {
+
+        final extra = extraWindowOf(windowId);
+        if (extra == null) {
+            return windowId == mainSdlWindowId ? setWindowPosition(x, y) : false;
+        }
+        if (extra.fullscreen) return false;
+        final result = SDL.setWindowPosition(extra.window, x, y);
+        if (result) {
+            SDL.syncWindow(extra.window);
+            SDL.getWindowPosition(extra.window, _sdlPoint);
+            extra.posX = _sdlPoint.x;
+            extra.posY = _sdlPoint.y;
+        }
+        return result;
+
+    }
+
+    override public function setWindowSizeOf(windowId:Int, width:Int, height:Int):Bool {
+
+        final extra = extraWindowOf(windowId);
+        if (extra == null) {
+            return windowId == mainSdlWindowId ? setWindowSize(width, height) : false;
+        }
+        if (width <= 0 || height <= 0 || extra.fullscreen) return false;
+
+        final prevW = extra.w;
+        final prevH = extra.h;
+        if (SDL.isWindowMaximized(extra.window)) {
+            // A maximized window ignores size requests: restore it first
+            SDL.restoreWindow(extra.window);
+            SDL.syncWindow(extra.window);
+        }
+        resizeSdlWindowToLogicalSize(extra.window, width, height);
+        updateExtraWindowMetrics(extra);
+        return extra.w != prevW || extra.h != prevH;
+
+    }
+
+    override public function setWindowMinimumSizeOf(windowId:Int, width:Int, height:Int):Void {
+
+        final extra = extraWindowOf(windowId);
+        if (extra == null) {
+            if (windowId == mainSdlWindowId) setWindowMinimumSize(width, height);
+            return;
+        }
+        extra.minW = width > 0 ? width : 0;
+        extra.minH = height > 0 ? height : 0;
+        applyExtraWindowMinimumSize(extra);
+
+    }
+
+    override public function setWindowTitleOf(windowId:Int, title:String):Void {
+
+        final extra = extraWindowOf(windowId);
+        if (extra != null) {
+            SDL.setWindowTitle(extra.window, title);
+        }
+        else if (windowId == mainSdlWindowId) {
+            setWindowTitle(title);
+        }
+
+    }
+
+    /**
+     * Shows a window. The main window: as `showWindow` (it does something for a window
+     * created hidden only, as before).
+     */
+    override public function showWindowOf(windowId:Int):Void {
+
+        final extra = extraWindowOf(windowId);
+        if (extra != null) {
+            showExtraWindow(extra);
+        }
+        else if (windowId == mainSdlWindowId) {
+            showWindow();
+        }
+
+    }
+
+    /**
+     * Hides a window. The main window is then as a window created hidden
+     * (`config.window.startsHidden`): `showWindowOf`, `showWindow` or
+     * `showWindowAfterNextFrame` show it again.
+     */
+    override public function hideWindowOf(windowId:Int):Void {
+
+        final extra = extraWindowOf(windowId);
+        if (extra != null) {
+            SDL.hideWindow(extra.window);
+            extra.hidden = true;
+            syncAppVisibility();
+        }
+        else if (windowId == mainSdlWindowId && window != null && !windowHidden) {
+            showWindowAfterFrame = false;
+            windowHidden = true;
+            SDL.hideWindow(window);
+        }
+
+    }
+
+    override public function isWindowVisibleOf(windowId:Int):Bool {
+
+        final sdlWindow = sdlWindowOf(windowId);
+        if (sdlWindow == null) return false;
+        return (SDL.windowState(sdlWindow) & (SDL.WINDOW_STATE_HIDDEN | SDL.WINDOW_STATE_MINIMIZED)) == 0;
+
+    }
+
+    override public function minimizeWindowOf(windowId:Int):Void {
+
+        final sdlWindow = sdlWindowOf(windowId);
+        if (sdlWindow != null) SDL.minimizeWindow(sdlWindow);
+
+    }
+
+    override public function maximizeWindowOf(windowId:Int):Void {
+
+        final sdlWindow = sdlWindowOf(windowId);
+        if (sdlWindow != null) SDL.maximizeWindow(sdlWindow);
+
+    }
+
+    override public function restoreWindowOf(windowId:Int):Void {
+
+        final sdlWindow = sdlWindowOf(windowId);
+        if (sdlWindow != null) SDL.restoreWindow(sdlWindow);
+
+    }
+
+    override public function isWindowMaximizedOf(windowId:Int):Bool {
+
+        final sdlWindow = sdlWindowOf(windowId);
+        return sdlWindow != null && SDL.isWindowMaximized(sdlWindow);
+
+    }
+
+    override public function isWindowMinimizedOf(windowId:Int):Bool {
+
+        final sdlWindow = sdlWindowOf(windowId);
+        return sdlWindow != null && (SDL.windowState(sdlWindow) & SDL.WINDOW_STATE_MINIMIZED) != 0;
+
+    }
+
+    override public function isWindowFocusedOf(windowId:Int):Bool {
+
+        final extra = extraWindowOf(windowId);
+        if (extra != null) return extra.focused;
+        return windowId == mainSdlWindowId && windowFocused;
+
+    }
+
+    override public function activateWindowOf(windowId:Int):Void {
+
+        final extra = extraWindowOf(windowId);
+        if (extra != null) {
+            #if !clay_sdl_headless
+            SDL.raiseWindow(extra.window);
+            #end
+        }
+        else if (windowId == mainSdlWindowId) {
+            activateWindow();
+        }
+
+    }
+
+    override public function setWindowFullscreenOf(windowId:Int, fullscreen:Bool):Bool {
+
+        final extra = extraWindowOf(windowId);
+        if (extra == null) {
+            return windowId == mainSdlWindowId ? setWindowFullscreen(fullscreen) : false;
+        }
+
+        #if mac
+        if (SDL.isWindowInFullscreenSpace(extra.window) && !extra.sdlFullscreen) {
+            // Already in the fullscreen of a space, like the main window
+            return fullscreen;
+        }
+        #end
+        if (extra.fullscreen == fullscreen) {
+            return true;
+        }
+        extra.sdlFullscreen = fullscreen;
+        extra.fullscreen = fullscreen;
+
+        // Let SDL restore/resize the window itself, even if DPI changes in the process
+        SDL.setDpiChangeHandlerBypass(true);
+        final result = SDL.setWindowFullscreen(extra.window, fullscreen);
+        SDL.setDpiChangeHandlerBypass(false);
+        return result;
+
+    }
+
+    override public function setWindowBorderlessOf(windowId:Int, borderless:Bool):Void {
+
+        final extra = extraWindowOf(windowId);
+        if (extra == null) {
+            if (windowId == mainSdlWindowId) setWindowBorderless(borderless);
+            return;
+        }
+        extra.borderless = borderless;
+        SDL.setWindowBordered(extra.window, !borderless);
+        #if windows
+        if (extra.borderlessShadow) {
+            // A window with the border of the system keeps its frame as it is
+            SDL.setWindowBorderlessShadow(extra.window, borderless);
+        }
+        #end
+        applyExtraWindowResizeBorder(extra);
+        #if mac
+        if (!borderless && extra.titleBarStyle != 0) {
+            // The title bar is created again by AppKit: style it again
+            SDL.setWindowTitleBarStyle(extra.window, extra.titleBarStyle, extra.titleBarButtonsX, extra.titleBarButtonsY);
+        }
+        #end
+
+    }
+
+    override public function setWindowTitleBarStyleOf(windowId:Int, style:Int, buttonsX:Float, buttonsY:Float):Void {
+
+        final extra = extraWindowOf(windowId);
+        if (extra == null) {
+            if (windowId == mainSdlWindowId) setWindowTitleBarStyle(style, buttonsX, buttonsY);
+            return;
+        }
+        extra.titleBarStyle = style;
+        extra.titleBarButtonsX = buttonsX;
+        extra.titleBarButtonsY = buttonsY;
+        #if mac
+        SDL.setWindowTitleBarStyle(extra.window, style, buttonsX, buttonsY);
+        #end
+
+    }
+
+    override public function setWindowHitRegionsOf(windowId:Int, regions:Array<Float>):Void {
+
+        final extra = extraWindowOf(windowId);
+        if (extra == null) {
+            if (windowId == mainSdlWindowId) setWindowHitRegions(regions);
+            return;
+        }
+        extra.hitRegions = regions != null ? regions.copy() : [];
+        applyExtraWindowHitRegions(extra);
+
+    }
+
+    override public function showWindowMenuOf(windowId:Int, x:Float, y:Float):Void {
+
+        final extra = extraWindowOf(windowId);
+        if (extra == null) {
+            if (windowId == mainSdlWindowId) showWindowMenu(x, y);
+            return;
+        }
+        final scale = sdlWindowDesktopScale(extra.window);
+        SDL.showWindowSystemMenu(extra.window, Std.int(x * scale), Std.int(y * scale));
+
+    }
+
+    override public function windowDisplayUsableBoundsOf(windowId:Int, result:Array<Int>):Bool {
+
+        final sdlWindow = sdlWindowOf(windowId);
+        if (sdlWindow == null) return false;
+        while (result.length < 4) result.push(0);
+        return SDL.getWindowDisplayUsableBounds(sdlWindow, result);
+
+    }
+
+    /** Wayland tells an app neither where the pointer is on the desktop nor where its windows are. */
+    var waylandChecked:Bool = false;
+
+    var wayland:Bool = false;
+
+    function isWayland():Bool {
+
+        if (!waylandChecked) {
+            waylandChecked = true;
+            wayland = SDL.getCurrentVideoDriver() == 'wayland';
+        }
+        return wayland;
+
+    }
+
+    override public function globalMousePosition(result:Array<Float>):Bool {
+
+        if (isWayland()) return false;
+        while (result.length < 2) result.push(0);
+        SDL.getGlobalMouseState(result);
+        return true;
+
+    }
+
+    override public function captureMouse(enabled:Bool):Bool {
+
+        return SDL.captureMouse(enabled);
+
+    }
+
+    /**
+     * The window of the app in front at a point of the desktop. A tool window that cannot
+     * take the focus (the image that follows a drag) is never the answer: what is under it
+     * is. SDL does not know which window is in front: the system is asked where it can
+     * tell (macOS, Windows); elsewhere (X11) the windows that got the focus last are taken
+     * to be in front, the ones that stay on top first.
+     */
+    override public function windowIdAtGlobalPoint(x:Float, y:Float):Int {
+
+        if (window == null || isWayland()) return -1;
+
+        final candidates = windowIdCandidates;
+        candidates.resize(0);
+        candidates.push(mainSdlWindowId);
+        for (i in 0...extraWindows.length) {
+            final extra = extraWindows[i];
+            if (extra.utility && !extra.focusable) continue;
+            candidates.push(extra.id);
+        }
+
+        final native = SDL.windowIdAtGlobalPoint(x, y, candidates);
+        if (native > 0) return native;
+        if (native == 0) return -1;
+
+        // The system does not tell: from the order the windows got the focus in
+        var best = -1;
+        var bestOnTop = false;
+        var bestOrder = -1;
+        for (i in 0...candidates.length) {
+            final id = candidates[i];
+            final extra = id != mainSdlWindowId ? extraWindowOf(id) : null;
+            final sdlWindow = extra != null ? extra.window : window;
+            if ((SDL.windowState(sdlWindow) & (SDL.WINDOW_STATE_HIDDEN | SDL.WINDOW_STATE_MINIMIZED)) != 0) continue;
+            SDL.getWindowPosition(sdlWindow, _sdlPoint);
+            SDL.getWindowSize(sdlWindow, _sdlSize);
+            if (x < _sdlPoint.x || y < _sdlPoint.y || x >= _sdlPoint.x + _sdlSize.w || y >= _sdlPoint.y + _sdlSize.h) continue;
+            final onTop = extra != null && extra.alwaysOnTop;
+            final order = extra != null ? extra.focusOrder : mainFocusOrder;
+            if (best == -1 || (onTop && !bestOnTop) || (onTop == bestOnTop && order > bestOrder)) {
+                best = id;
+                bestOnTop = onTop;
+                bestOrder = order;
+            }
+        }
+        return best;
+
+    }
+
+    override public function displays(result:Array<Float>):Int {
+
+        result.resize(0);
+        return SDL.getDisplays(result);
+
+    }
+
+    #end
 
 /// Input
 
@@ -2424,10 +3525,10 @@ class SDLRuntime extends clay.base.BaseRuntime {
             case SDL.SDL_EVENT_MOUSE_MOTION:
                 if (!skipMouseEvents) {
                     app.input.emitMouseMove(
-                        toPixels(e.motionX),
-                        toPixels(e.motionY),
-                        toPixels(e.motionXrel),
-                        toPixels(e.motionYrel),
+                        eventToPixels(e, e.motionX),
+                        eventToPixels(e, e.motionY),
+                        eventToPixels(e, e.motionXrel),
+                        eventToPixels(e, e.motionYrel),
                         e.timestamp.toInt() / 1000.0,
                         Std.int(e.windowID)
                     );
@@ -2436,8 +3537,8 @@ class SDLRuntime extends clay.base.BaseRuntime {
             case SDL.SDL_EVENT_MOUSE_BUTTON_DOWN:
                 if (!skipMouseEvents) {
                     app.input.emitMouseDown(
-                        toPixels(e.mouseX),
-                        toPixels(e.mouseY),
+                        eventToPixels(e, e.mouseX),
+                        eventToPixels(e, e.mouseY),
                         e.mouseButton - 1,
                         e.timestamp.toInt() / 1000.0,
                         Std.int(e.windowID)
@@ -2446,8 +3547,8 @@ class SDLRuntime extends clay.base.BaseRuntime {
             case SDL.SDL_EVENT_MOUSE_BUTTON_UP:
                 if (!skipMouseEvents) {
                     app.input.emitMouseUp(
-                        toPixels(e.mouseX),
-                        toPixels(e.mouseY),
+                        eventToPixels(e, e.mouseX),
+                        eventToPixels(e, e.mouseY),
                         e.mouseButton - 1,
                         e.timestamp.toInt() / 1000.0,
                         Std.int(e.windowID)
@@ -2737,6 +3838,15 @@ class SDLRuntime extends clay.base.BaseRuntime {
         return Math.floor(pixelDensity * value);
     }
 
+    /** A mouse coordinate of an event, in pixels of the window the event is for. */
+    inline function eventToPixels(e:SDLEvent, value:Float):Int {
+        #if ((mac || windows || linux) && !(ios || tvos || android))
+        return extraWindows.length == 0 ? toPixels(value) : Math.floor(pixelDensityOf(Std.int(e.windowID)) * value);
+        #else
+        return toPixels(value);
+        #end
+    }
+
     /** Helper to return a `ModState` (shift, ctrl etc) from a given `InputEvent` */
     function toKeyMod(modValue:Int):ModState {
 
@@ -2776,6 +3886,29 @@ class SDLRuntime extends clay.base.BaseRuntime {
     static inline var SDL_EVENT_WINDOW_LAST:Int = 0x21A;
 
     function handleWindowEvent(e:SDLEvent) {
+
+        #if ((mac || windows || linux) && !(ios || tvos || android))
+        if (multiWindowUsed) {
+            final windowEventType:Int = e.type;
+            if (windowEventType >= SDL_EVENT_WINDOW_FIRST && windowEventType <= SDL_EVENT_WINDOW_LAST) {
+                final eventWindowId:Int = Std.int(e.windowID);
+                if (eventWindowId != mainSdlWindowId) {
+                    // An event of another window: what is below is about the main window
+                    // only. A window that was destroyed has events left in the queue
+                    // (hidden, focus lost, destroyed): nobody is told about them
+                    final extra = extraWindowOf(eventWindowId);
+                    if (extra != null) {
+                        handleExtraWindowEvent(extra, e);
+                        syncAppVisibility();
+                    }
+                    return;
+                }
+                if (windowEventType == SDL.SDL_EVENT_WINDOW_FOCUS_GAINED) {
+                    mainFocusOrder = ++focusCounter;
+                }
+            }
+        }
+        #end
 
         var data1 = e.windowData1;
         var data2 = e.windowData2;
@@ -2943,6 +4076,10 @@ class SDLRuntime extends clay.base.BaseRuntime {
         inLiveResizeFrame = true;
         try {
             updateWindowMetrics();
+            #if ((mac || windows || linux) && !(ios || tvos || android))
+            // The window being resized may be another one: its size is read as well
+            for (extra in extraWindows) updateExtraWindowMetrics(extra);
+            #end
             #if (mac && !ios)
             if (debugResize) {
                 debugResizeUntil = Timestamp.now() + 1.5;
@@ -2954,9 +4091,16 @@ class SDLRuntime extends clay.base.BaseRuntime {
             app.renderSkipped = false;
             app.emitRender();
             if (app.config.runtime.autoSwap && !app.renderSkipped) {
+                #if ((mac || windows || linux) && !(ios || tvos || android))
+                if (extraWindows.length == 0 && !swapIntervalDirty || presentExtraWindows()) windowSwap();
+                #else
                 windowSwap();
+                #end
                 if (showWindowAfterFrame) showWindow();
             }
+            #if ((mac || windows || linux) && !(ios || tvos || android))
+            if (extraWindows.length > 0) endExtraWindowsFrame();
+            #end
             lastFrameTime = Timestamp.now();
         }
         catch (e:Dynamic) {
@@ -3130,3 +4274,95 @@ class SDLRuntime extends clay.base.BaseRuntime {
     }
 
 }
+
+#if ((mac || windows || linux) && !(ios || tvos || android))
+
+/**
+ * What the runtime keeps for a window opened with `SDLRuntime.createWindow`: what it keeps
+ * in its own fields for the main window.
+ */
+@:headerCode('#include "linc_sdl.h"')
+@:allow(clay.sdl.SDLRuntime)
+private class SDLExtraWindow {
+
+    /** The id SDL gave to the window (the `windowId` of its events). */
+    var id:Int = 0;
+
+    var window:SDLWindowPointer = null;
+
+    /** Width in pixels */
+    var w:Int = 0;
+
+    /** Height in pixels */
+    var h:Int = 0;
+
+    /** Ratio from SDL window coordinates (mouse, window size) to pixels */
+    var pixelDensity:Float = 1.0;
+
+    /** Position in desktop coordinates, updated when the window moves */
+    var posX:Int = 0;
+
+    var posY:Int = 0;
+
+    /** Minimum size in logical units (0: none) */
+    var minW:Int = 0;
+
+    var minH:Int = 0;
+
+    var focused:Bool = false;
+
+    /** See `SDLRuntime.focusCounter` */
+    var focusOrder:Int = 0;
+
+    /** Not shown yet, or hidden since (SDL events, and the calls that show and hide it) */
+    var hidden:Bool = true;
+
+    var minimized:Bool = false;
+
+    var occluded:Bool = false;
+
+    /** Fullscreen, by SDL or in a space of macOS */
+    var fullscreen:Bool = false;
+
+    /** Fullscreen asked through SDL (`setWindowFullscreenOf`) */
+    var sdlFullscreen:Bool = false;
+
+    /** Made current during the frame: presented at its end */
+    var drawn:Bool = false;
+
+    var resizable:Bool = true;
+
+    var borderless:Bool = false;
+
+    var borderlessShadow:Bool = false;
+
+    var focusable:Bool = true;
+
+    var utility:Bool = false;
+
+    var alwaysOnTop:Bool = false;
+
+    /** The id of the window this one stays above, or -1 */
+    var parentId:Int = -1;
+
+    var titleBarStyle:Int = 0;
+
+    var titleBarButtonsX:Float = -1;
+
+    var titleBarButtonsY:Float = -1;
+
+    /** The hit regions as they were given (logical units), kept for a change of display scale. */
+    var hitRegions:Array<Float> = [];
+
+    #if (mac && gles_angle)
+    /** Value of `maximumDrawableCount` last given to the Metal layer (0: none yet) */
+    var appliedMaxDrawables:Int = 0;
+
+    var maxDrawablesDirty:Bool = true;
+    #end
+
+    function new() {}
+
+}
+
+#end

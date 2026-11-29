@@ -2,6 +2,7 @@
 #include "./linc_sdl.h"
 
 #include <locale.h>
+#include <map>
 #include <vector>
 #include <string>
 
@@ -152,48 +153,66 @@ namespace linc {
         }
 
         // Window hit regions: flat (x, y, width, height, SDL_HitTestResult)
-        // in window coordinates, the last matching region wins. SDL may call
-        // the hit test from another thread (Windows), hence the mutex.
-        static std::vector<float> hitRegions;
+        // in window coordinates, the last matching region wins. Each window
+        // has its own regions and its own resize border (an app can have
+        // more windows than the main one). SDL may call the hit test from
+        // another thread (Windows), hence the mutex.
+        struct WindowHitState {
+            std::vector<float> regions;
+
+            // Thickness of the edges that resize a borderless resizable
+            // window, in window coordinates (0: none). A borderless window
+            // has no border of the system left to resize it from.
+            float resizeBorder = 0;
+
+            // True while the app moves the window itself from its draggable
+            // regions (macOS overlay title bar, see linc_sdl_window_mac.mm):
+            // SDL is then told those regions are normal, else it would drop
+            // the mouse moves over them (the hover of a control would never
+            // end) and arm its own window drag
+            bool dragsHandledByApp = false;
+        };
+
+        static std::map<SDL_Window*, WindowHitState> hitStates;
         static SDL_Mutex* hitRegionsMutex = NULL;
 
-        // True while the app moves the window itself from its draggable
-        // regions (macOS overlay title bar, see linc_sdl_window_mac.mm): SDL
-        // is then told those regions are normal, else it would drop the
-        // mouse moves over them (the hover of a control would never end)
-        // and arm its own window drag
-        static bool windowDragsHandledByApp = false;
-
-        void setWindowDragsHandledByApp(bool handled) {
-            windowDragsHandledByApp = handled;
+        static void ensureHitRegionsMutex() {
+            if (hitRegionsMutex == NULL) {
+                hitRegionsMutex = SDL_CreateMutex();
+            }
         }
 
-        // The kind of the region at `area`, the last matching region wins
-        static SDL_HitTestResult hitKindAt(const SDL_Point* area) {
-            SDL_HitTestResult result = SDL_HITTEST_NORMAL;
+        void setWindowDragsHandledByApp(SDL_Window* window, bool handled) {
+            ensureHitRegionsMutex();
             SDL_LockMutex(hitRegionsMutex);
+            std::map<SDL_Window*, WindowHitState>::iterator it = hitStates.find(window);
+            if (it != hitStates.end()) {
+                it->second.dragsHandledByApp = handled;
+            }
+            else if (handled) {
+                hitStates[window].dragsHandledByApp = true;
+            }
+            SDL_UnlockMutex(hitRegionsMutex);
+        }
+
+        // The kind of the region at `area`, the last matching region wins.
+        // Called with the mutex held.
+        static SDL_HitTestResult hitKindAt(const WindowHitState& state, const SDL_Point* area) {
+            const std::vector<float>& hitRegions = state.regions;
             for (int i = (int)hitRegions.size() - 5; i >= 0; i -= 5) {
                 float x = hitRegions[i];
                 float y = hitRegions[i + 1];
                 if (area->x >= x && area->x < x + hitRegions[i + 2] && area->y >= y && area->y < y + hitRegions[i + 3]) {
-                    result = (SDL_HitTestResult)(int)hitRegions[i + 4];
-                    break;
+                    return (SDL_HitTestResult)(int)hitRegions[i + 4];
                 }
             }
-            SDL_UnlockMutex(hitRegionsMutex);
-            return result;
+            return SDL_HITTEST_NORMAL;
         }
-
-        // Thickness of the edges that resize a borderless resizable window,
-        // in window coordinates (0: none). A borderless window has no border
-        // of the system left to resize it from.
-        static float windowResizeBorder = 0;
 
         // The resize kind of the edge or corner of the window at `area`, or
         // SDL_HITTEST_NORMAL away from them (and for a window that is not
         // resizable, maximized or fullscreen)
-        static SDL_HitTestResult resizeBorderKindAt(SDL_Window* window, const SDL_Point* area) {
-            const float border = windowResizeBorder;
+        static SDL_HitTestResult resizeBorderKindAt(SDL_Window* window, float border, const SDL_Point* area) {
             if (border <= 0) return SDL_HITTEST_NORMAL;
             const SDL_WindowFlags flags = SDL_GetWindowFlags(window);
             if ((flags & SDL_WINDOW_RESIZABLE) == 0 || (flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS)) != SDL_WINDOW_BORDERLESS) {
@@ -223,32 +242,43 @@ namespace linc {
         }
 
         static SDL_HitTestResult SDLCALL hitTestCallback(SDL_Window* window, const SDL_Point* area, void* data) {
-            SDL_HitTestResult edge = resizeBorderKindAt(window, area);
+            // The state of the window is copied out under the mutex: the
+            // calls to SDL below are made without it
+            float border = 0;
+            bool dragsHandledByApp = false;
+            SDL_HitTestResult result = SDL_HITTEST_NORMAL;
+            SDL_LockMutex(hitRegionsMutex);
+            std::map<SDL_Window*, WindowHitState>::iterator it = hitStates.find(window);
+            if (it != hitStates.end()) {
+                border = it->second.resizeBorder;
+                dragsHandledByApp = it->second.dragsHandledByApp;
+                result = hitKindAt(it->second, area);
+            }
+            SDL_UnlockMutex(hitRegionsMutex);
+            SDL_HitTestResult edge = resizeBorderKindAt(window, border, area);
             if (edge != SDL_HITTEST_NORMAL) {
                 return edge;
             }
-            SDL_HitTestResult result = hitKindAt(area);
-            if (result == SDL_HITTEST_DRAGGABLE && windowDragsHandledByApp) {
+            if (result == SDL_HITTEST_DRAGGABLE && dragsHandledByApp) {
                 return SDL_HITTEST_NORMAL;
             }
             return result;
         }
 
         void setWindowHitRegions(SDL_Window* window, ::Array<Float> regions) {
-            if (hitRegionsMutex == NULL) {
-                hitRegionsMutex = SDL_CreateMutex();
-            }
+            ensureHitRegionsMutex();
             int count = regions != null() ? regions->length : 0;
             SDL_LockMutex(hitRegionsMutex);
-            hitRegions.clear();
+            WindowHitState& state = hitStates[window];
+            state.regions.clear();
             for (int i = 0; i + 4 < count; i += 5) {
                 for (int k = 0; k < 5; k++) {
-                    hitRegions.push_back((float)regions[i + k]);
+                    state.regions.push_back((float)regions[i + k]);
                 }
             }
-            bool empty = hitRegions.empty();
+            bool none = state.regions.empty() && state.resizeBorder <= 0;
             SDL_UnlockMutex(hitRegionsMutex);
-            SDL_SetWindowHitTest(window, empty && windowResizeBorder <= 0 ? NULL : hitTestCallback, NULL);
+            SDL_SetWindowHitTest(window, none ? NULL : hitTestCallback, NULL);
             #if defined(__APPLE__) && !TARGET_OS_IPHONE
             // The overlay title bar moves the window from the regions
             windowHitRegionsChanged(window);
@@ -256,14 +286,13 @@ namespace linc {
         }
 
         void setWindowResizeBorder(SDL_Window* window, float border) {
-            if (hitRegionsMutex == NULL) {
-                hitRegionsMutex = SDL_CreateMutex();
-            }
-            windowResizeBorder = border;
+            ensureHitRegionsMutex();
             SDL_LockMutex(hitRegionsMutex);
-            bool empty = hitRegions.empty();
+            WindowHitState& state = hitStates[window];
+            state.resizeBorder = border;
+            bool none = state.regions.empty() && border <= 0;
             SDL_UnlockMutex(hitRegionsMutex);
-            SDL_SetWindowHitTest(window, empty && border <= 0 ? NULL : hitTestCallback, NULL);
+            SDL_SetWindowHitTest(window, none ? NULL : hitTestCallback, NULL);
         }
 
         // The kind of the hit region at a point in window coordinates, the
@@ -272,14 +301,27 @@ namespace linc {
             if (hitRegionsMutex == NULL) {
                 return -1;
             }
+            int result = -1;
             SDL_LockMutex(hitRegionsMutex);
-            bool empty = hitRegions.empty();
-            SDL_UnlockMutex(hitRegionsMutex);
-            if (empty) {
-                return -1;
+            std::map<SDL_Window*, WindowHitState>::iterator it = hitStates.find(window);
+            if (it != hitStates.end() && !it->second.regions.empty()) {
+                SDL_Point point = { x, y };
+                result = (int)hitKindAt(it->second, &point);
             }
-            SDL_Point point = { x, y };
-            return (int)hitKindAt(&point);
+            SDL_UnlockMutex(hitRegionsMutex);
+            return result;
+        }
+
+        // The window is about to be destroyed: its hit test is removed
+        // first, so that SDL no longer calls it, then its state is dropped
+        static void forgetWindowHitState(SDL_Window* window) {
+            if (hitRegionsMutex == NULL) {
+                return;
+            }
+            SDL_SetWindowHitTest(window, NULL, NULL);
+            SDL_LockMutex(hitRegionsMutex);
+            hitStates.erase(window);
+            SDL_UnlockMutex(hitRegionsMutex);
         }
 
         void raiseWindow(SDL_Window* window) {
@@ -548,16 +590,30 @@ namespace linc {
         typedef UINT (WINAPI *GetDpiForWindowFunc)(HWND);
         typedef HRESULT (WINAPI *GetDpiForMonitorFunc)(HMONITOR, int, UINT*, UINT*);
 
-        static SDL_Window* dpiWindow = NULL;
-        static HWND dpiHwnd = NULL;
-        static WNDPROC dpiPrevWndProc = NULL;
+        // One per window whose procedure was replaced (an app can have more
+        // windows than the main one)
+        struct DpiState {
+            SDL_Window* window;
+            HWND hwnd;
+            WNDPROC prevWndProc;
+            UINT current;
+            // Client size in logical units (pixels at 96 DPI), as of the last resize at a stable DPI
+            double logicalWidth;
+            double logicalHeight;
+        };
+
+        // Only touched on the thread of the windows (the main thread)
+        static std::vector<DpiState*> dpiStates;
         static GetDpiForWindowFunc dpiGetDpiForWindow = NULL;
         static GetDpiForMonitorFunc dpiGetDpiForMonitor = NULL;
         static bool dpiBypass = false;
-        static UINT dpiCurrent = 0;
-        // Client size in logical units (pixels at 96 DPI), as of the last resize at a stable DPI
-        static double dpiLogicalWidth = 0;
-        static double dpiLogicalHeight = 0;
+
+        static DpiState* dpiStateOf(HWND hwnd) {
+            for (size_t i = 0; i < dpiStates.size(); i++) {
+                if (dpiStates[i]->hwnd == hwnd) return dpiStates[i];
+            }
+            return NULL;
+        }
 
         // Resize the window so that its client area has exactly the given size in pixels
         static void dpiSetClientSize(HWND hwnd, int x, int y, int clientWidth, int clientHeight) {
@@ -580,79 +636,106 @@ namespace linc {
         }
 
         // Whether the window and its monitor both use the DPI we were last notified about
-        static bool dpiIsStable(HWND hwnd) {
-            if (dpiGetDpiForWindow(hwnd) != dpiCurrent) return false;
+        static bool dpiIsStable(const DpiState* state) {
+            if (dpiGetDpiForWindow(state->hwnd) != state->current) return false;
             UINT dpiX = 0, dpiY = 0;
-            HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            HMONITOR monitor = MonitorFromWindow(state->hwnd, MONITOR_DEFAULTTONEAREST);
             if (monitor == NULL || dpiGetDpiForMonitor(monitor, 0 /* MDT_EFFECTIVE_DPI */, &dpiX, &dpiY) != S_OK) return false;
-            return dpiX == dpiCurrent;
+            return dpiX == state->current;
         }
 
         static LRESULT CALLBACK dpiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+            DpiState* state = dpiStateOf(hwnd);
+            if (state == NULL) {
+                // Not expected: the procedure is put back before the state is dropped
+                return DefWindowProc(hwnd, msg, wParam, lParam);
+            }
             if (msg == WM_SIZE) {
                 // Track the logical client size, but only when the DPI is stable
                 // (Windows may resize the window before notifying a DPI change)
                 const int width = LOWORD(lParam);
                 const int height = HIWORD(lParam);
-                if (wParam != SIZE_MINIMIZED && width > 0 && height > 0 && dpiIsStable(hwnd)) {
-                    dpiLogicalWidth = width * 96.0 / dpiCurrent;
-                    dpiLogicalHeight = height * 96.0 / dpiCurrent;
+                if (wParam != SIZE_MINIMIZED && width > 0 && height > 0 && dpiIsStable(state)) {
+                    state->logicalWidth = width * 96.0 / state->current;
+                    state->logicalHeight = height * 96.0 / state->current;
                 }
             }
             else if (msg == WM_DPICHANGED) {
                 const UINT newDpi = HIWORD(wParam);
-                dpiCurrent = newDpi;
+                state->current = newDpi;
 
-                if (!dpiBypass && newDpi != 0 && dpiLogicalWidth > 0 && dpiLogicalHeight > 0 &&
-                    !IsZoomed(hwnd) && (SDL_GetWindowFlags(dpiWindow) & SDL_WINDOW_FULLSCREEN) == 0) {
+                if (!dpiBypass && newDpi != 0 && state->logicalWidth > 0 && state->logicalHeight > 0 &&
+                    !IsZoomed(hwnd) && (SDL_GetWindowFlags(state->window) & SDL_WINDOW_FULLSCREEN) == 0) {
                     // Keep the logical client size on the new DPI (SDL would keep the size in pixels),
                     // at the position suggested by Windows (which keeps the window on the new display)
                     const RECT* suggested = (const RECT*)lParam;
                     dpiSetClientSize(
                         hwnd,
                         suggested->left, suggested->top,
-                        (int)(dpiLogicalWidth * newDpi / 96.0 + 0.5),
-                        (int)(dpiLogicalHeight * newDpi / 96.0 + 0.5)
+                        (int)(state->logicalWidth * newDpi / 96.0 + 0.5),
+                        (int)(state->logicalHeight * newDpi / 96.0 + 0.5)
                     );
                     return 0;
                 }
             }
-            return CallWindowProc(dpiPrevWndProc, hwnd, msg, wParam, lParam);
+            // The procedure is read before the call: the call may destroy the window
+            WNDPROC prev = state->prevWndProc;
+            return CallWindowProc(prev, hwnd, msg, wParam, lParam);
         }
 
         bool installDpiChangeHandler(SDL_Window* window) {
-            if (dpiHwnd != NULL) return false;
             HWND hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
             if (hwnd == NULL) return false;
+            if (dpiStateOf(hwnd) != NULL) return false;
             // Windows 10 1607+ functions, loaded dynamically
-            HMODULE user32 = GetModuleHandleW(L"user32.dll");
-            if (user32 == NULL) return false;
-            dpiGetDpiForWindow = (GetDpiForWindowFunc)GetProcAddress(user32, "GetDpiForWindow");
-            if (dpiGetDpiForWindow == NULL) return false;
-            HMODULE shcore = LoadLibraryW(L"shcore.dll");
-            if (shcore == NULL) return false;
-            dpiGetDpiForMonitor = (GetDpiForMonitorFunc)GetProcAddress(shcore, "GetDpiForMonitor");
-            if (dpiGetDpiForMonitor == NULL) return false;
-            dpiPrevWndProc = (WNDPROC)GetWindowLongPtr(hwnd, GWLP_WNDPROC);
-            if (dpiPrevWndProc == NULL) return false;
-            dpiCurrent = dpiGetDpiForWindow(hwnd);
-            if (dpiCurrent == 0) return false;
+            if (dpiGetDpiForWindow == NULL || dpiGetDpiForMonitor == NULL) {
+                HMODULE user32 = GetModuleHandleW(L"user32.dll");
+                if (user32 == NULL) return false;
+                dpiGetDpiForWindow = (GetDpiForWindowFunc)GetProcAddress(user32, "GetDpiForWindow");
+                if (dpiGetDpiForWindow == NULL) return false;
+                HMODULE shcore = LoadLibraryW(L"shcore.dll");
+                if (shcore == NULL) return false;
+                dpiGetDpiForMonitor = (GetDpiForMonitorFunc)GetProcAddress(shcore, "GetDpiForMonitor");
+                if (dpiGetDpiForMonitor == NULL) return false;
+            }
+            WNDPROC prevWndProc = (WNDPROC)GetWindowLongPtr(hwnd, GWLP_WNDPROC);
+            if (prevWndProc == NULL) return false;
+            UINT current = dpiGetDpiForWindow(hwnd);
+            if (current == 0) return false;
             RECT clientRect;
             GetClientRect(hwnd, &clientRect);
-            dpiLogicalWidth = clientRect.right * 96.0 / dpiCurrent;
-            dpiLogicalHeight = clientRect.bottom * 96.0 / dpiCurrent;
-            dpiWindow = window;
-            dpiHwnd = hwnd;
+            DpiState* state = new DpiState();
+            state->window = window;
+            state->hwnd = hwnd;
+            state->prevWndProc = prevWndProc;
+            state->current = current;
+            state->logicalWidth = clientRect.right * 96.0 / current;
+            state->logicalHeight = clientRect.bottom * 96.0 / current;
+            dpiStates.push_back(state);
             SetWindowLongPtr(hwnd, GWLP_WNDPROC, (LONG_PTR)dpiWndProc);
             return true;
         }
 
+        // Puts back the procedure of one window (before it is destroyed)
+        static void uninstallDpiChangeHandlerOf(SDL_Window* window) {
+            for (size_t i = 0; i < dpiStates.size(); i++) {
+                DpiState* state = dpiStates[i];
+                if (state->window == window) {
+                    SetWindowLongPtr(state->hwnd, GWLP_WNDPROC, (LONG_PTR)state->prevWndProc);
+                    dpiStates.erase(dpiStates.begin() + i);
+                    delete state;
+                    return;
+                }
+            }
+        }
+
         void uninstallDpiChangeHandler() {
-            if (dpiHwnd == NULL) return;
-            SetWindowLongPtr(dpiHwnd, GWLP_WNDPROC, (LONG_PTR)dpiPrevWndProc);
-            dpiWindow = NULL;
-            dpiHwnd = NULL;
-            dpiPrevWndProc = NULL;
+            for (size_t i = 0; i < dpiStates.size(); i++) {
+                DpiState* state = dpiStates[i];
+                SetWindowLongPtr(state->hwnd, GWLP_WNDPROC, (LONG_PTR)state->prevWndProc);
+                delete state;
+            }
+            dpiStates.clear();
         }
 
         void setDpiChangeHandlerBypass(bool bypass) {
@@ -693,11 +776,300 @@ namespace linc {
             return false;
         }
 
+        static void uninstallDpiChangeHandlerOf(SDL_Window* window) {}
+
         void uninstallDpiChangeHandler() {}
 
         void setDpiChangeHandlerBypass(bool bypass) {}
 
         #endif
+
+        // More windows than the main one (desktop). They are all drawn by
+        // the GL context of the main window, made current on each in turn.
+
+        #if defined(__APPLE__) && !TARGET_OS_IPHONE
+        // Parents to give to windows that were not shown yet (macOS), see
+        // createExtraWindow. Only touched on the main thread.
+        static std::map<SDL_Window*, SDL_Window*> pendingParents;
+
+        // Called once SDL showed the window. SDL checks that the parent is
+        // still a window, so one that was destroyed meanwhile is refused.
+        static void applyPendingParent(SDL_Window* window) {
+            std::map<SDL_Window*, SDL_Window*>::iterator it = pendingParents.find(window);
+            if (it == pendingParents.end()) return;
+            SDL_Window* parent = it->second;
+            pendingParents.erase(it);
+            SDL_SetWindowParent(window, parent);
+        }
+        #endif
+
+        // Opens a window that is not shown yet (see showWindow). `flags`
+        // are the flags every window of the app has; the ones of a tool
+        // window are given apart because they do not fit the 32 bits the
+        // haxe side keeps its flags in.
+        SDL_Window* createExtraWindow(::String title, int x, int y, int width, int height, Uint32 flags, bool utility, bool alwaysOnTop, bool focusable, bool transparent, SDL_Window* parent) {
+            SDL_WindowFlags allFlags = (SDL_WindowFlags)flags | SDL_WINDOW_HIDDEN;
+            if (utility) allFlags |= SDL_WINDOW_UTILITY;
+            if (alwaysOnTop) allFlags |= SDL_WINDOW_ALWAYS_ON_TOP;
+            if (!focusable) allFlags |= SDL_WINDOW_NOT_FOCUSABLE;
+            if (transparent) allFlags |= SDL_WINDOW_TRANSPARENT;
+
+            SDL_PropertiesID props = SDL_CreateProperties();
+            SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title.utf8_str());
+            // Both 0: the place the system gives
+            const bool placed = x != 0 || y != 0;
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, placed ? x : SDL_WINDOWPOS_UNDEFINED);
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, placed ? y : SDL_WINDOWPOS_UNDEFINED);
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, (Sint64)allFlags);
+            #if !(defined(__APPLE__) && !TARGET_OS_IPHONE)
+            if (parent != NULL) {
+                // The window stays above its parent, and is hidden and shown
+                // with it
+                SDL_SetPointerProperty(props, SDL_PROP_WINDOW_CREATE_PARENT_POINTER, parent);
+            }
+            #endif
+
+            SDL_Window* window = SDL_CreateWindowWithProperties(props);
+            SDL_DestroyProperties(props);
+
+            #if defined(__APPLE__) && !TARGET_OS_IPHONE
+            if (window != NULL && parent != NULL) {
+                // On macOS a window becomes visible when it is made the child
+                // of a visible one, and SDL then takes it as shown, at
+                // creation (SDL_PROP_WINDOW_CREATE_PARENT_POINTER) as well as
+                // later (SDL_SetWindowParent): the window gets its parent
+                // when it is first shown (see showWindow)
+                pendingParents[window] = parent;
+            }
+            #endif
+
+            #if defined(__APPLE__) && !TARGET_OS_IPHONE
+            if (window != NULL && utility) {
+                // SDL does nothing with the utility flag on macOS
+                setWindowUtilityMac(window);
+            }
+            #endif
+
+            return window;
+        }
+
+        // Destroys a window opened with createExtraWindow, after what this
+        // file keeps for it was dropped
+        void destroyExtraWindow(SDL_Window* window) {
+            if (window == NULL) return;
+            forgetWindowHitState(window);
+            uninstallDpiChangeHandlerOf(window);
+            #if defined(__APPLE__) && !TARGET_OS_IPHONE
+            forgetWindowTitleBar(window);
+            pendingParents.erase(window);
+            #endif
+            SDL_DestroyWindow(window);
+        }
+
+        bool setWindowParent(SDL_Window* window, SDL_Window* parent) {
+            return SDL_SetWindowParent(window, parent);
+        }
+
+        // Shows a window. `activate` false: it does not take the keyboard
+        // from the window that has it (SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN,
+        // read by SDL when the window is shown, put back after).
+        bool showWindow(SDL_Window* window, bool activate) {
+            if (activate) {
+                bool shown = SDL_ShowWindow(window);
+                #if defined(__APPLE__) && !TARGET_OS_IPHONE
+                applyPendingParent(window);
+                windowShownMac(window, false);
+                #endif
+                return shown;
+            }
+            const char* previous = SDL_GetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN);
+            std::string previousValue = previous != NULL ? previous : "";
+            SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+            bool result = SDL_ShowWindow(window);
+            // Some systems show the window later (X11 maps it when the events
+            // are next pumped): done now, while the hint still says no
+            SDL_SyncWindow(window);
+            if (previous != NULL) {
+                SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, previousValue.c_str());
+            }
+            else {
+                SDL_ResetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN);
+            }
+            #if defined(__APPLE__) && !TARGET_OS_IPHONE
+            // SDL puts a window it does not activate below the key window on
+            // macOS: brought above the others, still without the keyboard
+            applyPendingParent(window);
+            windowShownMac(window, true);
+            #endif
+            return result;
+        }
+
+        bool hideWindow(SDL_Window* window) {
+            return SDL_HideWindow(window);
+        }
+
+        bool setWindowPosition(SDL_Window* window, int x, int y) {
+            return SDL_SetWindowPosition(window, x, y);
+        }
+
+        bool setWindowSize(SDL_Window* window, int width, int height) {
+            return SDL_SetWindowSize(window, width, height);
+        }
+
+        bool setWindowMinimumSize(SDL_Window* window, int width, int height) {
+            return SDL_SetWindowMinimumSize(window, width, height);
+        }
+
+        bool syncWindow(SDL_Window* window) {
+            return SDL_SyncWindow(window);
+        }
+
+        // The state of a window as SDL knows it right now, as bits: 1 hidden,
+        // 2 minimized, 4 maximized, 8 has the keyboard, 16 fullscreen,
+        // 32 occluded
+        int windowState(SDL_Window* window) {
+            if (window == NULL) return 1;
+            const SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+            int state = 0;
+            if (flags & SDL_WINDOW_HIDDEN) state |= 1;
+            if (flags & SDL_WINDOW_MINIMIZED) state |= 2;
+            if (flags & SDL_WINDOW_MAXIMIZED) state |= 4;
+            if (flags & SDL_WINDOW_INPUT_FOCUS) state |= 8;
+            if (flags & SDL_WINDOW_FULLSCREEN) state |= 16;
+            if (flags & SDL_WINDOW_OCCLUDED) state |= 32;
+            return state;
+        }
+
+        // SDL sends SDL_EVENT_QUIT when the last window that is shown asks to
+        // close (SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE). With more windows than
+        // the main one the app decides what closing a window means, so the
+        // hint is turned off while such windows exist, and put back after.
+        static bool quitHintOverridden = false;
+        static bool quitHintHadValue = false;
+        static std::string quitHintValue;
+
+        void setQuitOnLastWindowClose(bool enabled) {
+            if (!enabled) {
+                if (quitHintOverridden) return;
+                const char* previous = SDL_GetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE);
+                quitHintHadValue = previous != NULL;
+                quitHintValue = previous != NULL ? previous : "";
+                quitHintOverridden = true;
+                SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
+            }
+            else {
+                if (!quitHintOverridden) return;
+                quitHintOverridden = false;
+                if (quitHintHadValue) {
+                    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, quitHintValue.c_str());
+                }
+                else {
+                    SDL_ResetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE);
+                }
+            }
+        }
+
+        // What the hint said before it was turned off: whether closing the
+        // last window quits the app
+        bool quitOnLastWindowCloseWanted() {
+            if (!quitHintOverridden) {
+                return SDL_GetHintBoolean(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, true);
+            }
+            if (!quitHintHadValue) return true;
+            return !(quitHintValue == "0" || quitHintValue == "false");
+        }
+
+        // Where the pointer is on the desktop, in desktop coordinates
+        void getGlobalMouseState(::Array<Float> result) {
+            float x = 0, y = 0;
+            SDL_GetGlobalMouseState(&x, &y);
+            result[0] = x;
+            result[1] = y;
+        }
+
+        bool captureMouse(bool enabled) {
+            return SDL_CaptureMouse(enabled);
+        }
+
+        // Appends to `result`, for each display: x, y, width, height of its
+        // usable bounds (in desktop coordinates), then its content scale.
+        // Returns the number of displays.
+        int getDisplays(::Array<Float> result) {
+            int count = 0;
+            SDL_DisplayID* displays = SDL_GetDisplays(&count);
+            if (displays == NULL) {
+                return 0;
+            }
+            int written = 0;
+            for (int i = 0; i < count; i++) {
+                SDL_Rect rect;
+                if (!SDL_GetDisplayUsableBounds(displays[i], &rect) && !SDL_GetDisplayBounds(displays[i], &rect)) {
+                    continue;
+                }
+                float scale = SDL_GetDisplayContentScale(displays[i]);
+                if (scale <= 0) scale = 1.0f;
+                result->push((Float)rect.x);
+                result->push((Float)rect.y);
+                result->push((Float)rect.w);
+                result->push((Float)rect.h);
+                result->push((Float)scale);
+                written++;
+            }
+            SDL_free(displays);
+            return written;
+        }
+
+        #if defined(SDL_PLATFORM_WINDOWS)
+        static int windowIdOfHwnd(HWND hwnd, ::Array<int> candidates) {
+            if (hwnd == NULL) return 0;
+            for (int i = 0; i < candidates->length; i++) {
+                SDL_Window* window = SDL_GetWindowFromID((SDL_WindowID)candidates[i]);
+                if (window == NULL) continue;
+                HWND candidate = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+                if (candidate == hwnd) return candidates[i];
+            }
+            return 0;
+        }
+        #endif
+
+        // The id of the window, among `candidates` (SDL window ids), that is
+        // in front at a point of the desktop (desktop coordinates): 0 when
+        // none of them is there, -1 when the system has no way to tell which
+        // window is in front (SDL has no such query either). Windows that
+        // are not candidates, of this app or of another, are looked through.
+        int windowIdAtGlobalPoint(float x, float y, ::Array<int> candidates) {
+            if (candidates == null() || candidates->length == 0) {
+                return 0;
+            }
+            #if defined(__APPLE__) && !TARGET_OS_IPHONE
+            return windowIdAtGlobalPointMac(x, y, candidates);
+            #elif defined(SDL_PLATFORM_WINDOWS)
+            POINT point;
+            point.x = (LONG)SDL_floorf(x);
+            point.y = (LONG)SDL_floorf(y);
+            // The window the system itself would give the pointer to
+            HWND hit = WindowFromPoint(point);
+            if (hit != NULL) {
+                int id = windowIdOfHwnd(GetAncestor(hit, GA_ROOT), candidates);
+                if (id != 0) return id;
+            }
+            // It is not a candidate (the image that follows a drag, a window
+            // of another app): down the windows of the desktop, front to back
+            int guard = 0;
+            for (HWND hwnd = GetTopWindow(NULL); hwnd != NULL && guard < 4096; hwnd = GetWindow(hwnd, GW_HWNDNEXT), guard++) {
+                if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) continue;
+                RECT rect;
+                if (!GetWindowRect(hwnd, &rect) || !PtInRect(&rect, point)) continue;
+                int id = windowIdOfHwnd(hwnd, candidates);
+                if (id != 0) return id;
+            }
+            return 0;
+            #else
+            return -1;
+            #endif
+        }
 
         bool GL_SetAttribute(int attr, int value) {
             return SDL_GL_SetAttribute((SDL_GLAttr)attr, value);

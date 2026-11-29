@@ -21,15 +21,49 @@
 #include <hxcpp.h>
 #endif
 
+#include <vector>
+
 #include "linc_sdl.h"
 
-static int _clayTitleBarStyle = 0;
-static CGFloat _clayTitleBarButtonsX = -1;
-static CGFloat _clayTitleBarButtonsY = -1;
-static BOOL _clayTitleBarButtonsMoved = NO;
-// Not retained: the window of the app lives as long as the app
-static __unsafe_unretained NSWindow *_clayTitleBarWindow = nil;
-static NSMutableArray *_clayTitleBarObservers = nil;
+// What is kept for the title bar of one window. An app can have more windows
+// than the main one, each with its own style. A state is created the first
+// time a window is given a style, and dropped when the window is destroyed
+// (forgetWindowTitleBar); the one of the main window lives as long as the app.
+struct ClayTitleBarState {
+    SDL_Window *sdlWindow;
+    // Not retained: the state is dropped before the window is destroyed
+    __unsafe_unretained NSWindow *nsWindow;
+    int style;
+    CGFloat buttonsX;
+    CGFloat buttonsY;
+    BOOL buttonsMoved;
+    // Tokens of the notification observers of this window
+    NSMutableArray *observers;
+};
+
+// Only touched on the main thread
+static std::vector<ClayTitleBarState *> _clayTitleBarStates;
+
+static ClayTitleBarState *clayTitleBarStateOf(NSWindow *nsWindow) {
+    if (nsWindow == nil) {
+        return NULL;
+    }
+    for (size_t i = 0; i < _clayTitleBarStates.size(); i++) {
+        if (_clayTitleBarStates[i]->nsWindow == nsWindow) {
+            return _clayTitleBarStates[i];
+        }
+    }
+    return NULL;
+}
+
+static ClayTitleBarState *clayTitleBarStateOfSdl(SDL_Window *window) {
+    for (size_t i = 0; i < _clayTitleBarStates.size(); i++) {
+        if (_clayTitleBarStates[i]->sdlWindow == window) {
+            return _clayTitleBarStates[i];
+        }
+    }
+    return NULL;
+}
 
 // Overlay style and window drags. With a full size content view, the views
 // of AppKit's title bar (about 34 points at the top) lie above the content
@@ -43,19 +77,19 @@ static NSMutableArray *_clayTitleBarObservers = nil;
 // system's title bar does (zoom or minimize, from the user's preference).
 // Without hit regions, and in the default style, the window stays movable
 // by the system and nothing changes.
-static SDL_Window *_claySdlWindow = NULL;
 static IMP _claySdlMouseDown = NULL;
 
 // Whether a press at `location` (window coordinates of AppKit, from the
 // bottom) is on a draggable region: 1 or 0 from the hit regions in overlay
 // style, -1 when the system decides
 static int clayCanMoveWindowAt(NSWindow *nsWindow, NSPoint location) {
-    if (_clayTitleBarStyle != 1 || _claySdlWindow == NULL || nsWindow == nil || nsWindow != _clayTitleBarWindow) {
+    ClayTitleBarState *state = clayTitleBarStateOf(nsWindow);
+    if (state == NULL || state->style != 1) {
         return -1;
     }
     // Window coordinates from the top, computed like SDL's own hit test
     const int height = (int)[[nsWindow contentView] frame].size.height;
-    const int kind = linc::sdl::windowHitKindAt(_claySdlWindow, (int)location.x, height - (((int)location.y) - 1));
+    const int kind = linc::sdl::windowHitKindAt(state->sdlWindow, (int)location.x, height - (((int)location.y) - 1));
     if (kind < 0) {
         return -1;
     }
@@ -99,7 +133,7 @@ static void clayMouseDown(id self, SEL _cmd, NSEvent *event) {
 }
 
 // Replaces `mouseDown:` of the class of the window's content view (SDL's
-// view), once
+// view), once: every window of SDL has a content view of that class
 static void clayInstallMouseDown(NSWindow *nsWindow) {
     if (_claySdlMouseDown != NULL) {
         return;
@@ -119,17 +153,18 @@ static void clayInstallMouseDown(NSWindow *nsWindow) {
 }
 
 // Movable by the system unless the overlay title bar has hit regions
-static void clayUpdateMovable(NSWindow *nsWindow) {
-    if (nsWindow == nil) {
+static void clayUpdateMovable(SDL_Window *window, NSWindow *nsWindow) {
+    if (window == NULL || nsWindow == nil) {
         return;
     }
-    const BOOL regions = _claySdlWindow != NULL && linc::sdl::windowHitKindAt(_claySdlWindow, 0, 0) >= 0;
-    const BOOL movable = !(_clayTitleBarStyle == 1 && regions);
+    ClayTitleBarState *state = clayTitleBarStateOf(nsWindow);
+    const BOOL regions = state != NULL && linc::sdl::windowHitKindAt(window, 0, 0) >= 0;
+    const BOOL movable = !(state != NULL && state->style == 1 && regions);
     if ([nsWindow isMovable] != movable) {
         [nsWindow setMovable:movable];
     }
     // The drags are then started here (clayMouseDown), not by SDL
-    linc::sdl::setWindowDragsHandledByApp(!movable);
+    linc::sdl::setWindowDragsHandledByApp(window, !movable);
 }
 
 static NSWindow *clayCocoaWindow(SDL_Window *window) {
@@ -142,7 +177,8 @@ static NSWindow *clayCocoaWindow(SDL_Window *window) {
 
 // Places the three standard buttons. The view that holds the title bar is
 // resized so that the buttons sit at the requested distance from the top.
-static void clayLayoutTitleBarButtons(NSWindow *nsWindow) {
+static void clayLayoutTitleBarButtons(ClayTitleBarState *state) {
+    NSWindow *nsWindow = state != NULL ? state->nsWindow : nil;
     if (nsWindow == nil) {
         return;
     }
@@ -163,11 +199,11 @@ static void clayLayoutTitleBarButtons(NSWindow *nsWindow) {
         return;
     }
 
-    BOOL custom = _clayTitleBarStyle == 1 && (_clayTitleBarButtonsX >= 0 || _clayTitleBarButtonsY >= 0);
+    BOOL custom = state->style == 1 && (state->buttonsX >= 0 || state->buttonsY >= 0);
     if (!custom) {
-        if (_clayTitleBarButtonsMoved) {
+        if (state->buttonsMoved) {
             // Back to the layout of the system: AppKit computes it again
-            _clayTitleBarButtonsMoved = NO;
+            state->buttonsMoved = NO;
             NSRect frame = [nsWindow frame];
             NSRect contentLayout = [nsWindow contentLayoutRect];
             CGFloat height = frame.size.height - (contentLayout.origin.y + contentLayout.size.height);
@@ -193,25 +229,25 @@ static void clayLayoutTitleBarButtons(NSWindow *nsWindow) {
     NSRect closeFrame = [close frame];
     CGFloat spacing = [miniaturize frame].origin.x - closeFrame.origin.x;
     CGFloat buttonHeight = closeFrame.size.height;
-    CGFloat x = _clayTitleBarButtonsX >= 0 ? _clayTitleBarButtonsX : closeFrame.origin.x;
+    CGFloat x = state->buttonsX >= 0 ? state->buttonsX : closeFrame.origin.x;
 
     CGFloat originY = closeFrame.origin.y;
-    if (_clayTitleBarButtonsY >= 0) {
+    if (state->buttonsY >= 0) {
         // The container is as high as the buttons plus the same margin above
         // and below them, and stays attached to the top of the window
-        CGFloat containerHeight = buttonHeight + 2 * _clayTitleBarButtonsY;
+        CGFloat containerHeight = buttonHeight + 2 * state->buttonsY;
         NSRect containerFrame = [container frame];
         containerFrame.size.height = containerHeight;
         containerFrame.origin.y = [nsWindow frame].size.height - containerHeight;
         [container setFrame:containerFrame];
-        originY = _clayTitleBarButtonsY;
+        originY = state->buttonsY;
     }
 
     NSButton *buttons[3] = { close, miniaturize, zoom };
     for (int i = 0; i < 3; i++) {
         [buttons[i] setFrameOrigin:NSMakePoint(x + i * spacing, originY)];
     }
-    _clayTitleBarButtonsMoved = YES;
+    state->buttonsMoved = YES;
 }
 
 // The overlay title bar: the content under a transparent title bar without
@@ -226,24 +262,16 @@ static void clayApplyOverlayStyle(NSWindow *nsWindow) {
     [nsWindow setTitleVisibility:NSWindowTitleHidden];
 }
 
-static void clayObserveTitleBarWindow(NSWindow *nsWindow) {
-    if (_clayTitleBarWindow == nsWindow && _clayTitleBarObservers != nil) {
+// Applies the place of the buttons again when AppKit lays the title bar of
+// the window out. The observers are added once per window.
+static void clayObserveTitleBarWindow(ClayTitleBarState *state) {
+    if (state->observers != nil) {
         return;
     }
+    state->observers = [[NSMutableArray alloc] init];
+    NSWindow *nsWindow = state->nsWindow;
+    SDL_Window *sdlWindow = state->sdlWindow;
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
-    if (_clayTitleBarObservers != nil) {
-        for (id observer in _clayTitleBarObservers) {
-            [center removeObserver:observer];
-        }
-        [_clayTitleBarObservers removeAllObjects];
-    }
-    else {
-        _clayTitleBarObservers = [[NSMutableArray alloc] init];
-    }
-    _clayTitleBarWindow = nsWindow;
-    if (nsWindow == nil) {
-        return;
-    }
     NSArray *names = @[
         NSWindowDidResizeNotification,
         NSWindowDidEndLiveResizeNotification,
@@ -255,13 +283,15 @@ static void clayObserveTitleBarWindow(NSWindow *nsWindow) {
     ];
     for (NSNotificationName name in names) {
         // queue:nil runs the block on the thread that posts the notification
-        // (the main thread for window notifications)
+        // (the main thread for window notifications). The blocks keep the
+        // SDL window, not the state: the state is looked up again each time,
+        // as it is dropped when the window is destroyed
         id observer = [center addObserverForName:name
             object:nsWindow
             queue:nil
             usingBlock:^(NSNotification *notification) {
-                NSWindow *target = _clayTitleBarWindow;
-                if (target != nil && _clayTitleBarStyle == 1) {
+                ClayTitleBarState *target = clayTitleBarStateOfSdl(sdlWindow);
+                if (target != NULL && target->style == 1) {
                     if ([[notification name] isEqualToString:NSWindowDidExitFullScreenNotification]) {
                         // SDL gives the window its windowed style again when
                         // it leaves fullscreen (windowDidExitFullScreen:
@@ -269,18 +299,18 @@ static void clayObserveTitleBarWindow(NSWindow *nsWindow) {
                         // the full size content view: applied again once SDL
                         // is done (the next turn of the main loop)
                         dispatch_async(dispatch_get_main_queue(), ^{
-                            NSWindow *again = _clayTitleBarWindow;
-                            if (again != nil && _clayTitleBarStyle == 1) {
-                                clayApplyOverlayStyle(again);
+                            ClayTitleBarState *again = clayTitleBarStateOfSdl(sdlWindow);
+                            if (again != NULL && again->style == 1) {
+                                clayApplyOverlayStyle(again->nsWindow);
                                 clayLayoutTitleBarButtons(again);
-                                clayUpdateMovable(again);
+                                clayUpdateMovable(again->sdlWindow, again->nsWindow);
                             }
                         });
                     }
                     clayLayoutTitleBarButtons(target);
                 }
             }];
-        [_clayTitleBarObservers addObject:observer];
+        [state->observers addObject:observer];
     }
 }
 
@@ -294,15 +324,26 @@ namespace linc {
                 if (nsWindow == nil) {
                     return;
                 }
-                _clayTitleBarStyle = style == 1 ? 1 : 0;
-                _clayTitleBarButtonsX = buttonsX;
-                _clayTitleBarButtonsY = buttonsY;
+                ClayTitleBarState *state = clayTitleBarStateOfSdl(window);
+                if (state == NULL) {
+                    state = new ClayTitleBarState();
+                    state->sdlWindow = window;
+                    state->nsWindow = nsWindow;
+                    state->style = 0;
+                    state->buttonsX = -1;
+                    state->buttonsY = -1;
+                    state->buttonsMoved = NO;
+                    state->observers = nil;
+                    _clayTitleBarStates.push_back(state);
+                }
+                state->style = style == 1 ? 1 : 0;
+                state->buttonsX = buttonsX;
+                state->buttonsY = buttonsY;
 
                 NSWindowStyleMask mask = [nsWindow styleMask];
-                if (_clayTitleBarStyle == 1) {
+                if (state->style == 1) {
                     clayApplyOverlayStyle(nsWindow);
-                    clayObserveTitleBarWindow(nsWindow);
-                    _claySdlWindow = window;
+                    clayObserveTitleBarWindow(state);
                     clayInstallMouseDown(nsWindow);
                 }
                 else {
@@ -312,15 +353,110 @@ namespace linc {
                     [nsWindow setTitlebarAppearsTransparent:NO];
                     [nsWindow setTitleVisibility:NSWindowTitleVisible];
                 }
-                clayLayoutTitleBarButtons(nsWindow);
-                clayUpdateMovable(nsWindow);
+                clayLayoutTitleBarButtons(state);
+                clayUpdateMovable(window, nsWindow);
+            }
+        }
+
+        // The window is about to be destroyed (linc_sdl.cpp)
+        void forgetWindowTitleBar(SDL_Window* window) {
+            @autoreleasepool {
+                for (size_t i = 0; i < _clayTitleBarStates.size(); i++) {
+                    ClayTitleBarState *state = _clayTitleBarStates[i];
+                    if (state->sdlWindow != window) {
+                        continue;
+                    }
+                    if (state->observers != nil) {
+                        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+                        for (id observer in state->observers) {
+                            [center removeObserver:observer];
+                        }
+                        [state->observers removeAllObjects];
+                        #if !__has_feature(objc_arc)
+                        [state->observers release];
+                        #endif
+                        state->observers = nil;
+                    }
+                    _clayTitleBarStates.erase(_clayTitleBarStates.begin() + i);
+                    delete state;
+                    return;
+                }
             }
         }
 
         // Called when the hit regions change (linc_sdl.cpp)
         void windowHitRegionsChanged(SDL_Window* window) {
             @autoreleasepool {
-                clayUpdateMovable(clayCocoaWindow(window));
+                clayUpdateMovable(window, clayCocoaWindow(window));
+            }
+        }
+
+        // A tool window: SDL does nothing with SDL_WINDOW_UTILITY on macOS.
+        // The window is left out of the Window menu and of the windows the
+        // user cycles through (cmd-`), and follows the app from one space
+        // to another instead of being a window of its own in Mission Control.
+        void setWindowUtilityMac(SDL_Window* window) {
+            @autoreleasepool {
+                NSWindow *nsWindow = clayCocoaWindow(window);
+                if (nsWindow == nil) {
+                    return;
+                }
+                [nsWindow setExcludedFromWindowsMenu:YES];
+                NSWindowCollectionBehavior behavior = [nsWindow collectionBehavior];
+                behavior &= ~(NSWindowCollectionBehaviorManaged | NSWindowCollectionBehaviorParticipatesInCycle);
+                behavior |= NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle;
+                [nsWindow setCollectionBehavior:behavior];
+            }
+        }
+
+        // After SDL showed a window opened with createExtraWindow.
+        // AppKit gives a window the level of its parent when it becomes its
+        // child, which SDL does each time it shows a window that has a
+        // parent: a window that stays on top is given its level again, else
+        // it would only stay above its parent. `orderFront`: the window is
+        // brought above the others of its level, without the keyboard and
+        // without activating the app.
+        void windowShownMac(SDL_Window* window, bool orderFront) {
+            @autoreleasepool {
+                NSWindow *nsWindow = clayCocoaWindow(window);
+                if (nsWindow == nil || [nsWindow isMiniaturized]) {
+                    return;
+                }
+                const SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+                if ((flags & SDL_WINDOW_ALWAYS_ON_TOP) != 0 && (flags & SDL_WINDOW_FULLSCREEN) == 0
+                    && [nsWindow level] != NSFloatingWindowLevel) {
+                    [nsWindow setLevel:NSFloatingWindowLevel];
+                }
+                if (orderFront) {
+                    [nsWindow orderFront:nil];
+                }
+            }
+        }
+
+        // The candidate (SDL window id) in front at a point of the desktop
+        // (SDL's desktop coordinates: points, from the top left corner of
+        // the primary display), 0 when none is there. AppKit is asked for
+        // the window at the point, then for the one below it, and so on:
+        // the windows that are not candidates are looked through.
+        int windowIdAtGlobalPointMac(float x, float y, ::Array<int> candidates) {
+            @autoreleasepool {
+                // AppKit counts from the bottom left corner of the primary display
+                const CGFloat primaryHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
+                const NSPoint point = NSMakePoint(x, primaryHeight - y);
+                NSInteger number = 0;
+                for (int guard = 0; guard < 1024; guard++) {
+                    number = [NSWindow windowNumberAtPoint:point belowWindowWithWindowNumber:number];
+                    if (number <= 0) {
+                        return 0;
+                    }
+                    for (int i = 0; i < candidates->length; i++) {
+                        NSWindow *nsWindow = clayCocoaWindow(SDL_GetWindowFromID((SDL_WindowID)candidates[i]));
+                        if (nsWindow != nil && [nsWindow windowNumber] == number) {
+                            return candidates[i];
+                        }
+                    }
+                }
+                return 0;
             }
         }
 
@@ -433,8 +569,9 @@ namespace linc {
                         spacing = [miniaturize frame].origin.x - [close frame].origin.x;
                     }
                 }
+                ClayTitleBarState *titleBarState = clayTitleBarStateOfSdl(window);
                 NSString *text = [NSString stringWithFormat:@"style=%d fullSize=%d transparent=%d titleHidden=%d close=%g,%g spacing=%g",
-                    _clayTitleBarStyle,
+                    titleBarState != NULL ? titleBarState->style : 0,
                     (mask & NSWindowStyleMaskFullSizeContentView) != 0 ? 1 : 0,
                     [nsWindow titlebarAppearsTransparent] ? 1 : 0,
                     [nsWindow titleVisibility] == NSWindowTitleHidden ? 1 : 0,

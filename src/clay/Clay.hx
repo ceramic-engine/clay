@@ -397,7 +397,7 @@ class Clay {
                 windowOccluded = false;
             case _:
         }
-        var visible = !windowHidden && !windowMinimized && !windowOccluded;
+        var visible = otherWindowVisible || (!windowHidden && !windowMinimized && !windowOccluded);
         if (visible != windowVisible) {
             windowVisible = visible;
             throttle.visibilityChanged(visible);
@@ -452,6 +452,12 @@ class Clay {
     var windowMinimized = false;
 
     var windowOccluded = false;
+
+    /**
+     * Set by a runtime that has more windows than the main one (see `BaseRuntime`): one of
+     * the other windows is on screen. The app is then visible whatever the main window is.
+     */
+    var otherWindowVisible = false;
 
     function extractAppId():Void {
 

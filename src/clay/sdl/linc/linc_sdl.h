@@ -88,7 +88,15 @@ namespace linc {
         ::String windowTitleBarDescribe(SDL_Window* window);
         ::String windowTitleBarCanMoveAt(SDL_Window* window, int x, int y);
         void windowHitRegionsChanged(SDL_Window* window);
-        void setWindowDragsHandledByApp(bool handled);
+        void setWindowDragsHandledByApp(SDL_Window* window, bool handled);
+        // The window is about to be destroyed: what is kept for its title bar is dropped
+        void forgetWindowTitleBar(SDL_Window* window);
+        // A tool window: not in the Window menu, not cycled through (cmd-`)
+        void setWindowUtilityMac(SDL_Window* window);
+        // After SDL showed a window: its level when it stays on top, and (orderFront) above the others without the keyboard
+        void windowShownMac(SDL_Window* window, bool orderFront);
+        // See windowIdAtGlobalPoint
+        int windowIdAtGlobalPointMac(float x, float y, ::Array<int> candidates);
         int windowOcclusionVisible(SDL_Window* window);
         int windowIsInFullscreenSpace(SDL_Window* window);
         ::String windowLayerDescribe(SDL_Window* window);
@@ -159,6 +167,29 @@ namespace linc {
 
         // Windows only (false elsewhere): the shadow and rounded corners of the system around a borderless window
         bool setWindowBorderlessShadow(SDL_Window* window, bool shadow);
+
+        // More windows than the main one (desktop)
+        SDL_Window* createExtraWindow(::String title, int x, int y, int width, int height, Uint32 flags, bool utility, bool alwaysOnTop, bool focusable, bool transparent, SDL_Window* parent);
+        void destroyExtraWindow(SDL_Window* window);
+        bool setWindowParent(SDL_Window* window, SDL_Window* parent);
+        bool showWindow(SDL_Window* window, bool activate);
+        bool hideWindow(SDL_Window* window);
+        bool setWindowPosition(SDL_Window* window, int x, int y);
+        bool setWindowSize(SDL_Window* window, int width, int height);
+        bool setWindowMinimumSize(SDL_Window* window, int width, int height);
+        bool syncWindow(SDL_Window* window);
+        // Bits: 1 hidden, 2 minimized, 4 maximized, 8 has the keyboard, 16 fullscreen, 32 occluded
+        int windowState(SDL_Window* window);
+        // SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE: turned off (false) while the app has more windows, put back (true) after
+        void setQuitOnLastWindowClose(bool enabled);
+        bool quitOnLastWindowCloseWanted();
+        // Pointer position on the desktop, written as x, y
+        void getGlobalMouseState(::Array<Float> result);
+        bool captureMouse(bool enabled);
+        // For each display: x, y, width, height of its usable bounds, then its content scale
+        int getDisplays(::Array<Float> result);
+        // Id of the window in front at a point of the desktop among the candidates: 0 none, -1 the system does not tell
+        int windowIdAtGlobalPoint(float x, float y, ::Array<int> candidates);
 
         // OpenGL
         bool GL_SetAttribute(int attr, int value);

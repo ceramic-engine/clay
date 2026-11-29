@@ -221,6 +221,60 @@ class WebRuntime extends clay.base.BaseRuntime {
      */
     var rightButtonDown:Bool = false;
 
+    /**
+     * The windows opened with `createWindow()` (see "More windows than the main one"),
+     * in the order they were opened.
+     */
+    var childWindows:Array<WebChildWindow> = [];
+
+    /** The id the next window opened gets: the main one keeps `webWindowId`. */
+    var nextWindowId:Int = webWindowId + 1;
+
+    /** The window made current that is not the main one, or null (see `makeWindowCurrent()`). */
+    var currentChild:WebChildWindow = null;
+
+    /**
+     * Whether the canvas holds more than the main window: an area above it for what is
+     * drawn for the other windows. The size of the main window is then
+     * `mainPixelWidth` by `mainPixelHeight`, not the size of the canvas.
+     */
+    var canvasEnlarged:Bool = false;
+
+    var mainPixelWidth:Int = 0;
+
+    var mainPixelHeight:Int = 0;
+
+    /** The `object-view-box` given to the canvas while it is enlarged, or null. */
+    var canvasViewBox:String = null;
+
+    /** Whether the size the canvas needs may have changed (a window opened, closed or resized). */
+    var canvasBackingDirty:Bool = false;
+
+    /** Whether `events.render()` is running: the canvas is not resized then, it would clear what was drawn. */
+    var inRender:Bool = false;
+
+    /** Whether an animation frame is requested, and from which window (null: the main page). */
+    var framePending:Bool = false;
+
+    var frameChild:WebChildWindow = null;
+
+    var frameRequestId:Int = 0;
+
+    /** The window a key or text event being handled came to, when not the main one. */
+    var eventChild:WebChildWindow = null;
+
+    /** The window the last wheel event came to. */
+    var wheelWindowId:Int = webWindowId;
+
+    /**
+     * What opens and moves the windows of the desktop for the page (Electron: the
+     * exports of the main process of the Ceramic runner, found by `resolveWindowHost()`).
+     * Another host can be given here before the first call that needs it.
+     */
+    public var windowHost:Dynamic = null;
+
+    var windowHostResolved:Bool = false;
+
 /// Lifecycle
 
     override function init() {
@@ -234,7 +288,7 @@ class WebRuntime extends clay.base.BaseRuntime {
 
     override function ready() {
 
-        createWindow();
+        createMainWindow();
 
         Log.debug('Web / ready');
 
@@ -258,8 +312,9 @@ class WebRuntime extends clay.base.BaseRuntime {
         if (app.hasShutdown)
             return false;
 
+        framePending = false;
         if (!app.shuttingDown) {
-            js.Browser.window.requestAnimationFrame(loop);
+            requestFrame();
         }
 
         if (nextFrameCallbacks.length > 0) {
@@ -282,6 +337,9 @@ class WebRuntime extends clay.base.BaseRuntime {
             framesSinceBoundsCheck++;
             if (windowBoundsDirty || framesSinceBoundsCheck >= WINDOW_BOUNDS_CHECK_FRAMES || windowDevicePixelRatio() != windowDpr)
                 updateWindowBounds();
+
+            if (childWindows.length > 0 || canvasEnlarged)
+                updateChildWindows();
 
         }
 
@@ -355,7 +413,7 @@ class WebRuntime extends clay.base.BaseRuntime {
             // When the app draws nothing (it then sets `renderSkipped`), nothing else
             // touches the GL context here and the browser keeps the image of the canvas
             app.renderSkipped = false;
-            app.emitRender();
+            emitRender();
             if (app.renderSkipped)
                 drawnFramesInARow = 0;
             else if (drawnFramesInARow < EARLY_TICK_MAX_DRAWN_FRAMES)
@@ -424,6 +482,10 @@ class WebRuntime extends clay.base.BaseRuntime {
         earlyTickDeferred = false;
         earlyTickCount++;
 
+        // The sizes of the other windows are read at the start of a frame
+        if (childWindows.length > 0 || canvasEnlarged)
+            updateChildWindows();
+
         inFrame = true;
 
         app.emitTick(now);
@@ -433,7 +495,7 @@ class WebRuntime extends clay.base.BaseRuntime {
 
         // Not counted in `drawnFramesInARow`: only animation frames are
         app.renderSkipped = false;
-        app.emitRender();
+        emitRender();
 
         inFrame = false;
 
@@ -506,7 +568,8 @@ class WebRuntime extends clay.base.BaseRuntime {
     /** Whether an editable element has the focus: a `keypress` is then followed by `input`. */
     function editableHasFocus():Bool {
 
-        var active:Dynamic = js.Browser.document.activeElement;
+        // In the document of the window the event came to
+        var active:Dynamic = (eventChild != null ? eventChild.document : js.Browser.document).activeElement;
         if (active == null)
             return false;
         var tag:String = active.tagName;
@@ -656,7 +719,8 @@ class WebRuntime extends clay.base.BaseRuntime {
 
 /// Internal
 
-    function createWindow() {
+    /** The main window: the canvas of the page (`createWindow()` opens the other ones). */
+    function createMainWindow() {
 
         var config = app.config.window;
         window = js.Browser.document.createCanvasElement();
@@ -842,6 +906,9 @@ class WebRuntime extends clay.base.BaseRuntime {
         js.Browser.window.addEventListener('resize', _ -> windowBoundsDirty = true);
 
         js.Browser.document.addEventListener('visibilitychange', handleVisibilityChange);
+
+        // The other windows are drawn by this page: they go with it (a reload included)
+        js.Browser.window.addEventListener('pagehide', _ -> destroyChildWindows());
         js.Browser.window.addEventListener('focus', _ -> refreshWindowFocus());
         js.Browser.window.addEventListener('blur', _ -> refreshWindowFocus());
 
@@ -935,6 +1002,10 @@ class WebRuntime extends clay.base.BaseRuntime {
             app.emitWindowEvent(RESTORED, timestamp(), webWindowId, 0, 0);
         }
         refreshWindowFocus();
+
+        // A hidden page gets no animation frame: another window may give them
+        if (childWindows.length > 0)
+            rescheduleFrame();
 
     }
 
@@ -1214,6 +1285,8 @@ class WebRuntime extends clay.base.BaseRuntime {
 
         syncRightButton(ev);
 
+        wheelWindowId = webWindowId;
+
         // Smooth scrolling (pixels) on the beat of the frames when the browser delivers it
         // unevenly (see sampleWheel())
         if (ev.deltaMode == 0 && (app.config.runtime.wheelResampling || wheelResampler != null)) {
@@ -1257,7 +1330,7 @@ class WebRuntime extends clay.base.BaseRuntime {
 
         // Raw scroll deltas: the browser's pixels (deltaMode 0, and 2 which
         // GPUI's web platform treats as pixels too) or lines (deltaMode 1)
-        app.input.emitMouseScroll(deltaX, deltaY, unit, timestamp(), webWindowId);
+        app.input.emitMouseScroll(deltaX, deltaY, unit, timestamp(), wheelWindowId);
 
         final wheelFactor = 0.1; // Try to have consistent behavior between web and native platforms
 
@@ -1276,14 +1349,14 @@ class WebRuntime extends clay.base.BaseRuntime {
         wheelAccX -= wheelX;
         wheelAccY -= wheelY;
         if (wheelX != 0 || wheelY != 0) {
-            app.input.emitMouseWheel(wheelX, wheelY, timestamp(), webWindowId);
+            app.input.emitMouseWheel(wheelX, wheelY, timestamp(), wheelWindowId);
         }
         #else
         app.input.emitMouseWheel(
             deltaX * wheelFactor,
             deltaY * wheelFactor,
             timestamp(),
-            webWindowId
+            wheelWindowId
         );
         #end
 
@@ -1490,7 +1563,7 @@ class WebRuntime extends clay.base.BaseRuntime {
                             scanCode: scanCode,
                             repeat: ev.repeat,
                             modState: modState,
-                            windowId: webWindowId
+                            windowId: eventWindowId()
                         });
                     }
             }
@@ -1509,7 +1582,7 @@ class WebRuntime extends clay.base.BaseRuntime {
             ev.repeat,
             modState,
             timestamp(),
-            webWindowId
+            eventWindowId()
         );
         currentKeyEvent = null;
 
@@ -1545,7 +1618,7 @@ class WebRuntime extends clay.base.BaseRuntime {
                 ev.repeat,
                 modState,
                 timestamp(),
-                webWindowId
+                eventWindowId()
             );
             currentKeyEvent = null;
 
@@ -1567,7 +1640,7 @@ class WebRuntime extends clay.base.BaseRuntime {
                 text, 0, text.length,
                 INPUT,
                 timestamp(),
-                webWindowId
+                eventWindowId()
             );
 
         }
@@ -1873,12 +1946,20 @@ class WebRuntime extends clay.base.BaseRuntime {
         var pixelWidth = ScreenMetrics.canvasPixelSize(devicePixelWidth, bounds.width, windowDpr);
         var pixelHeight = ScreenMetrics.canvasPixelSize(devicePixelHeight, bounds.height, windowDpr);
 
-        if (w != windowW || h != windowH || dpr != windowDpr || pixelWidth != window.width || pixelHeight != window.height) {
+        if (w != windowW || h != windowH || dpr != windowDpr || pixelWidth != windowWidth() || pixelHeight != windowHeight()) {
             windowW = w;
             windowH = h;
-            window.width = pixelWidth;
-            window.height = pixelHeight;
-            app.emitWindowEvent(SIZE_CHANGED, timestamp(), webWindowId, window.width, window.height);
+            if (childWindows.length == 0 && !canvasEnlarged) {
+                window.width = pixelWidth;
+                window.height = pixelHeight;
+            }
+            else {
+                // The canvas also holds what is drawn for the other windows
+                mainPixelWidth = pixelWidth;
+                mainPixelHeight = pixelHeight;
+                updateCanvasBacking();
+            }
+            app.emitWindowEvent(SIZE_CHANGED, timestamp(), webWindowId, pixelWidth, pixelHeight);
         }
 
     }
@@ -2045,13 +2126,14 @@ class WebRuntime extends clay.base.BaseRuntime {
 
     override inline public function windowWidth():Int {
 
-        return window.width;
+        // With other windows open the canvas is larger than the main window (see `updateCanvasBacking()`)
+        return canvasEnlarged ? mainPixelWidth : window.width;
 
     }
 
     override inline public function windowHeight():Int {
 
-        return window.height;
+        return canvasEnlarged ? mainPixelHeight : window.height;
 
     }
 
@@ -2285,6 +2367,1217 @@ class WebRuntime extends clay.base.BaseRuntime {
 
     }
 
+/// More windows than the main one
+//
+// Another window is a window of the browser opened by the page with
+// `window.open('about:blank')`: it is in the same process and the same
+// JavaScript heap as the page, which gets its events and draws in it. This
+// needs a host that lets such a window open and gives it its place, its
+// frame and so on (`windowHost`): the Ceramic runner in Electron. Without
+// one (a page in a browser) there is only the main window.
+//
+// There is one WebGL context, the one of the canvas of the main window.
+// The other windows hold a plain canvas with a 2D context. While other
+// windows are open, the canvas of the main window is given more pixels
+// than the main window has: the area above the one of the main window
+// (`windowDrawOriginYOf()`) is where what is for another window is drawn,
+// and it is copied to the canvas of that window when another window is made
+// current or when the frame ends (in the same task: the drawing buffer is
+// not kept after it). The main window can be drawn at any time of the frame.
+// The canvas element keeps its box in the page: it only shows the bottom
+// left part of its pixels, the main window (CSS `object-view-box`), so that
+// whatever reads the place or the size of the canvas in the page still gets
+// the main window. With no other window open, the canvas is as it always was.
+
+    /** `windowHost`, looked for once: the exports of the Ceramic runner when the page runs in it. */
+    function resolveWindowHost():Dynamic {
+
+        if (!windowHostResolved) {
+            windowHostResolved = true;
+            if (windowHost == null && js.Browser.navigator.userAgent.toLowerCase().indexOf(' electron/') != -1) {
+                try {
+                    var found:Dynamic = js.Syntax.code("require('@electron/remote').require('./app.js')");
+                    if (found != null && found.prepareChildWindow != null)
+                        windowHost = found;
+                }
+                catch (e:Dynamic) {}
+            }
+        }
+        return windowHost;
+
+    }
+
+    /** The name the host knows a window by. */
+    inline function hostWindowName(windowId:Int):String {
+
+        return windowId == webWindowId ? 'main' : 'clay-window-' + windowId;
+
+    }
+
+    function childWindow(windowId:Int):WebChildWindow {
+
+        for (i in 0...childWindows.length) {
+            if (childWindows[i].id == windowId)
+                return childWindows[i];
+        }
+        return null;
+
+    }
+
+    inline function eventWindowId():Int {
+
+        return eventChild != null ? eventChild.id : webWindowId;
+
+    }
+
+    /**
+     * True in a host that opens windows for the page (see above), in a browser
+     * that shows a part of a canvas (`object-view-box`, Chromium).
+     */
+    override function supportsMultipleWindows():Bool {
+
+        if (resolveWindowHost() == null)
+            return false;
+        return js.Syntax.code("typeof CSS !== 'undefined' && CSS.supports != null && CSS.supports('object-view-box', 'inset(0px)')");
+
+    }
+
+    override function mainWindowId():Int {
+
+        return webWindowId;
+
+    }
+
+    override function createWindow(config:clay.Config.WindowConfig):Int {
+
+        if (!supportsMultipleWindows() || window == null)
+            return -1;
+
+        var host = resolveWindowHost();
+        var id = nextWindowId++;
+        var name = hostWindowName(id);
+        var width = config.width > 0 ? config.width : 1;
+        var height = config.height > 0 ? config.height : 1;
+        var hasPosition = config.x != 0 || config.y != 0;
+        var parent:String = null;
+        if (config.parentWindowId == webWindowId || childWindow(config.parentWindowId) != null)
+            parent = hostWindowName(config.parentWindowId);
+
+        // What the features of `window.open()` cannot say is given to the host first
+        host.prepareChildWindow(name, {
+            width: width,
+            height: height,
+            hasPosition: hasPosition,
+            x: config.x,
+            y: config.y,
+            title: config.title,
+            resizable: config.resizable,
+            minWidth: config.minWidth,
+            minHeight: config.minHeight,
+            hidden: config.startsHidden,
+            borderless: config.borderless,
+            shadow: config.borderlessShadow,
+            overlay: config.titleBarStyle == 1,
+            buttonsX: config.titleBarButtonsX,
+            buttonsY: config.titleBarButtonsY,
+            alwaysOnTop: config.alwaysOnTop,
+            focusable: config.focusable,
+            transparent: config.transparent,
+            utility: config.utility,
+            parent: parent
+        });
+
+        // The window must keep its animation frames when it is behind others:
+        // the loop runs from them while the main page is hidden
+        var features = 'popup=yes,width=$width,height=$height,window-no-background-throttling=yes';
+        if (hasPosition)
+            features += ',left=${config.x},top=${config.y}';
+
+        var opened:js.html.Window = null;
+        try {
+            opened = js.Browser.window.open('about:blank', name, features);
+        }
+        catch (e:Dynamic) {}
+        if (opened == null || opened.document == null) {
+            if (host.cancelChildWindow != null)
+                host.cancelChildWindow(name);
+            Log.warning('Web / Failed to open a window');
+            return -1;
+        }
+
+        var child = new WebChildWindow();
+        child.id = id;
+        child.name = name;
+        child.win = opened;
+        child.document = opened.document;
+        child.transparent = config.transparent;
+        child.focusable = config.focusable;
+        child.dpr = opened.devicePixelRatio == null ? 1.0 : opened.devicePixelRatio;
+        // The clock of a window starts when it opens: the times it gives (animation
+        // frames, events) are brought to the clock of the main page
+        var origin:Null<Float> = untyped opened.performance.timeOrigin;
+        var mainOrigin:Null<Float> = untyped js.Browser.window.performance.timeOrigin;
+        child.timeOffset = origin != null && mainOrigin != null ? origin - mainOrigin : 0;
+
+        var document = child.document;
+        if (config.title != null)
+            document.title = config.title;
+        var background = config.transparent ? 'transparent' : '#000000';
+        for (element in [document.documentElement, document.body]) {
+            element.style.margin = '0';
+            element.style.padding = '0';
+            element.style.width = '100%';
+            element.style.height = '100%';
+            element.style.overflow = 'hidden';
+            element.style.background = background;
+        }
+
+        // The canvas of the window: created with the document of that window
+        var canvas:js.html.CanvasElement = cast document.createElement('canvas');
+        canvas.id = app.config.runtime.windowId;
+        canvas.style.display = 'block';
+        canvas.style.position = 'fixed';
+        canvas.style.left = '0';
+        canvas.style.top = '0';
+        canvas.style.width = '100%';
+        canvas.style.height = '100%';
+        canvas.style.background = background;
+        canvas.style.outline = 'none';
+        canvas.tabIndex = -1;
+        document.body.appendChild(canvas);
+        child.canvas = canvas;
+        child.context = canvas.getContext('2d', { alpha: config.transparent });
+        // What is copied replaces what the canvas held, its transparency included
+        child.context.globalCompositeOperation = 'copy';
+
+        // Until the window tells its size, the one it was asked with
+        var cssWidth:Float = opened.innerWidth > 0 ? opened.innerWidth : width;
+        var cssHeight:Float = opened.innerHeight > 0 ? opened.innerHeight : height;
+        child.cssWidth = cssWidth;
+        child.cssHeight = cssHeight;
+        child.pixelWidth = Math.round(cssWidth * child.dpr);
+        child.pixelHeight = Math.round(cssHeight * child.dpr);
+        canvas.width = child.pixelWidth;
+        canvas.height = child.pixelHeight;
+
+        if (!canvasEnlarged) {
+            mainPixelWidth = window.width;
+            mainPixelHeight = window.height;
+            canvasEnlarged = true;
+        }
+        childWindows.push(child);
+
+        setupChildEvents(child);
+
+        if (host.listenChildWindow != null)
+            host.listenChildWindow(name, function(event:String, x:Int, y:Int) handleChildHostEvent(child, event, x, y));
+
+        Log.debug('Web / Created window $id - ${child.pixelWidth}x${child.pixelHeight} pixels (${cssWidth}x${cssHeight}@${child.dpr}x)');
+
+        // The canvas of the main window gets the pixels this window needs, now when
+        // nothing is being drawn, else when the next frame starts
+        canvasBackingDirty = true;
+        if (!inRender)
+            updateCanvasBacking();
+
+        // It may be the one window that gets animation frames
+        rescheduleFrame();
+
+        return id;
+
+    }
+
+    override function destroyWindow(windowId:Int):Void {
+
+        var child = childWindow(windowId);
+        if (child == null)
+            return;
+
+        forgetChildWindow(child);
+
+        var host = resolveWindowHost();
+        if (host != null && host.closeChildWindow != null) {
+            host.closeChildWindow(child.name);
+        }
+        else {
+            try {
+                child.win.close();
+            }
+            catch (e:Dynamic) {}
+        }
+
+    }
+
+    /** A window is closed, or about to be: nothing is drawn in it or comes from it any more. */
+    function forgetChildWindow(child:WebChildWindow):Void {
+
+        if (child.closed)
+            return;
+        child.closed = true;
+        childWindows.remove(child);
+        if (currentChild == child)
+            currentChild = null;
+        if (eventChild == child)
+            eventChild = null;
+
+        // The canvas of the main window gets its size back when the next frame starts
+        canvasBackingDirty = true;
+
+        if (frameChild == child) {
+            // The animation frame asked from that window never comes
+            frameChild = null;
+            if (framePending) {
+                framePending = false;
+                requestFrame();
+            }
+        }
+
+    }
+
+    function destroyChildWindows():Void {
+
+        while (childWindows.length > 0)
+            destroyWindow(childWindows[childWindows.length - 1].id);
+
+    }
+
+    override function windowExists(windowId:Int):Bool {
+
+        return windowId == webWindowId || childWindow(windowId) != null;
+
+    }
+
+    override function windowIds():Array<Int> {
+
+        var ids = [webWindowId];
+        for (i in 0...childWindows.length)
+            ids.push(childWindows[i].id);
+        return ids;
+
+    }
+
+    /**
+     * What is drawn from now on is for this window: in the area of the default
+     * framebuffer that starts at `windowDrawOriginYOf(windowId)` (x 0, the size of
+     * the window). The caller sets its viewport and its scissor to that area: a
+     * clear without a scissor clears what was drawn for every window. What was
+     * drawn for the window that was current is copied to it now. Nothing of the
+     * state of the graphics context is changed.
+     */
+    override function makeWindowCurrent(windowId:Int):Void {
+
+        var child:WebChildWindow = null;
+        if (windowId != webWindowId) {
+            child = childWindow(windowId);
+            if (child == null)
+                return;
+        }
+        if (child == currentChild)
+            return;
+
+        presentCurrentWindow();
+        currentChild = child;
+
+        // A window opened or made larger while drawing: its area is not there yet
+        // (this clears the canvas, and the main window is asked to draw again)
+        if (child != null && canvasBackingDirty)
+            updateCanvasBacking();
+
+    }
+
+    override function currentWindowId():Int {
+
+        return currentChild != null ? currentChild.id : webWindowId;
+
+    }
+
+    /**
+     * The main window is drawn at the bottom of the canvas, the others in the area
+     * above it, which the page never shows.
+     */
+    override function windowDrawOriginYOf(windowId:Int):Int {
+
+        return windowId == webWindowId || childWindow(windowId) == null ? 0 : windowHeight();
+
+    }
+
+    /**
+     * Copies what was drawn for the current window to its canvas. Nothing to do
+     * for the main window: the page shows its part of the canvas.
+     */
+    function presentCurrentWindow():Void {
+
+        var child = currentChild;
+        if (child == null || child.closed)
+            return;
+
+        // Canvas coordinates start at the top: the area is above the main window
+        var sourceY = window.height - windowHeight() - child.pixelHeight;
+        if (sourceY < 0 || child.pixelWidth > window.width || child.pixelWidth <= 0 || child.pixelHeight <= 0)
+            return;
+
+        try {
+            child.context.drawImage(
+                window,
+                0, sourceY, child.pixelWidth, child.pixelHeight,
+                0, 0, child.pixelWidth, child.pixelHeight
+            );
+        }
+        catch (e:Dynamic) {
+            // The window went away without telling
+            forgetChildWindow(child);
+        }
+
+    }
+
+    /** `events.render()`, then what a frame owes the windows: the main one is current again. */
+    function emitRender():Void {
+
+        inRender = true;
+        app.emitRender();
+        inRender = false;
+
+        if (currentChild != null) {
+            presentCurrentWindow();
+            currentChild = null;
+        }
+
+    }
+
+    /**
+     * Start of a frame with other windows open (or just closed): their sizes, and
+     * the size the canvas of the main window needs for them.
+     */
+    function updateChildWindows():Void {
+
+        var i = 0;
+        while (i < childWindows.length) {
+            var child = childWindows[i];
+            var gone = false;
+            try {
+                gone = child.win.closed;
+            }
+            catch (e:Dynamic) {
+                gone = true;
+            }
+            if (gone) {
+                // Closed with no event (its process ended it)
+                forgetChildWindow(child);
+                app.emitWindowEvent(CLOSE, timestamp(), child.id, 0, 0);
+                continue;
+            }
+            var dpr:Float = child.win.devicePixelRatio == null ? 1.0 : child.win.devicePixelRatio;
+            if (child.boundsDirty || dpr != child.dpr)
+                updateChildBounds(child);
+            i++;
+        }
+
+        // Someone else may have given the canvas its usual size (the page does
+        // when its own size changes)
+        if (canvasBackingDirty || window.width != canvasBackingWidth() || window.height != canvasBackingHeight())
+            updateCanvasBacking();
+
+    }
+
+    function updateChildBounds(child:WebChildWindow):Void {
+
+        child.boundsDirty = !child.resizeObserved;
+
+        var dpr:Float = child.win.devicePixelRatio == null ? 1.0 : child.win.devicePixelRatio;
+        var cssWidth:Float = child.win.innerWidth;
+        var cssHeight:Float = child.win.innerHeight;
+        // A window that has no size yet (or is being closed) keeps the last one
+        if (!(cssWidth > 0) || !(cssHeight > 0))
+            return;
+
+        var pixelWidth = ScreenMetrics.canvasPixelSize(child.devicePixelWidth, cssWidth, dpr);
+        var pixelHeight = ScreenMetrics.canvasPixelSize(child.devicePixelHeight, cssHeight, dpr);
+
+        child.cssWidth = cssWidth;
+        child.cssHeight = cssHeight;
+
+        if (dpr != child.dpr || pixelWidth != child.pixelWidth || pixelHeight != child.pixelHeight) {
+            child.dpr = dpr;
+            child.pixelWidth = pixelWidth;
+            child.pixelHeight = pixelHeight;
+            child.canvas.width = pixelWidth;
+            child.canvas.height = pixelHeight;
+            // The context is reset with the size of its canvas
+            child.context.globalCompositeOperation = 'copy';
+            canvasBackingDirty = true;
+            app.emitWindowEvent(SIZE_CHANGED, timestamp(), child.id, pixelWidth, pixelHeight);
+        }
+
+    }
+
+    /** Width the canvas of the main window needs: the one of the widest window. */
+    function canvasBackingWidth():Int {
+
+        var width = windowWidth();
+        for (i in 0...childWindows.length) {
+            if (childWindows[i].pixelWidth > width)
+                width = childWindows[i].pixelWidth;
+        }
+        return width;
+
+    }
+
+    /** Height the canvas of the main window needs: the main window, and above it the tallest of the others. */
+    function canvasBackingHeight():Int {
+
+        var height = 0;
+        for (i in 0...childWindows.length) {
+            if (childWindows[i].pixelHeight > height)
+                height = childWindows[i].pixelHeight;
+        }
+        return windowHeight() + height;
+
+    }
+
+    /**
+     * Gives the canvas of the main window the pixels the windows need, and makes
+     * it show only those of the main window. Its box in the page does not change:
+     * `object-view-box` tells which part of its pixels fills it, the bottom left
+     * `windowWidth()` by `windowHeight()`, one pixel of the canvas for one of the
+     * screen as before. Changing the size of a canvas clears it: the main window
+     * is asked to draw again (`EXPOSED`). With no other window left, the canvas
+     * gets back the size and the style it has when there never was one.
+     */
+    function updateCanvasBacking():Void {
+
+        canvasBackingDirty = false;
+
+        if (!canvasEnlarged)
+            return;
+
+        var mainWidth = mainPixelWidth;
+        var mainHeight = mainPixelHeight;
+        var width = canvasBackingWidth();
+        var height = canvasBackingHeight();
+        var changed = false;
+
+        if (window.width != width || window.height != height) {
+            window.width = width;
+            window.height = height;
+            changed = true;
+        }
+
+        if (childWindows.length == 0) {
+            // Now `windowWidth()` and `windowHeight()` are those of the canvas again
+            canvasEnlarged = false;
+            if (canvasViewBox != null) {
+                canvasViewBox = null;
+                window.style.removeProperty('object-view-box');
+            }
+        }
+        else {
+            var viewBox = 'inset(${height - mainHeight}px ${width - mainWidth}px 0px 0px)';
+            if (viewBox != canvasViewBox) {
+                canvasViewBox = viewBox;
+                window.style.setProperty('object-view-box', viewBox);
+            }
+        }
+
+        if (changed)
+            app.emitWindowEvent(EXPOSED, timestamp(), webWindowId, 0, 0);
+
+    }
+
+/// Animation frames with more windows
+
+    /**
+     * Asks for the next animation frame: from the main page, or, while it is
+     * hidden (minimized, covered: it gets none), from another window that is
+     * shown, so that the windows still on screen keep being drawn. One request at
+     * a time: there is never more than one loop.
+     */
+    function requestFrame():Void {
+
+        framePending = true;
+        var source = frameSourceChild();
+        frameChild = source;
+        if (source == null) {
+            frameRequestId = js.Browser.window.requestAnimationFrame(loop);
+        }
+        else {
+            frameRequestId = source.win.requestAnimationFrame(function(t:Float) {
+                if (frameChild == source && !source.closed)
+                    loop(t + source.timeOffset);
+            });
+        }
+
+    }
+
+    /** The window that gives the animation frames when the main page does not, or null for the main page. */
+    function frameSourceChild():WebChildWindow {
+
+        if (childWindows.length == 0 || !js.Browser.document.hidden)
+            return null;
+        for (i in 0...childWindows.length) {
+            var child = childWindows[i];
+            if (!child.closed && !child.document.hidden)
+                return child;
+        }
+        return null;
+
+    }
+
+    /** A window was shown, hidden, opened or closed: the frame that is waited for is asked from the right one. */
+    function rescheduleFrame():Void {
+
+        if (!framePending)
+            return;
+        var source = frameSourceChild();
+        if (source == frameChild)
+            return;
+        try {
+            if (frameChild == null)
+                js.Browser.window.cancelAnimationFrame(frameRequestId);
+            else
+                frameChild.win.cancelAnimationFrame(frameRequestId);
+        }
+        catch (e:Dynamic) {}
+        requestFrame();
+
+    }
+
+/// Events of the other windows
+
+    /** Runs a handler of the main window for an event that came to another one (see `eventChild`). */
+    inline function withEventChild(child:WebChildWindow, handler:()->Void):Void {
+
+        var previous = eventChild;
+        eventChild = child;
+        try {
+            handler();
+        }
+        catch (e:Dynamic) {
+            eventChild = previous;
+            js.Lib.rethrow();
+        }
+        eventChild = previous;
+
+    }
+
+    function setupChildEvents(child:WebChildWindow):Void {
+
+        var win = child.win;
+        var document = child.document;
+        var canvas = child.canvas;
+
+        // Window events
+
+        canvas.addEventListener('mouseenter', function(_) {
+            if (!child.closed)
+                app.emitWindowEvent(ENTER, timestamp(), child.id, 0, 0);
+        });
+        canvas.addEventListener('mouseleave', function(_) {
+            if (!child.closed)
+                app.emitWindowEvent(LEAVE, timestamp(), child.id, 0, 0);
+        });
+
+        // Size changes: the exact size in device pixels when the browser tells it.
+        // The observer is the one of the window observed (its own layout)
+        try {
+            var observer:Dynamic = js.Syntax.code('new ({0}.ResizeObserver)({1})', win, (entries:Array<Dynamic>) -> {
+                for (entry in entries) {
+                    var sizes:Array<Dynamic> = entry.devicePixelContentBoxSize;
+                    if (sizes != null && sizes.length > 0) {
+                        child.devicePixelWidth = Math.round(sizes[0].inlineSize);
+                        child.devicePixelHeight = Math.round(sizes[0].blockSize);
+                    }
+                }
+                child.boundsDirty = true;
+            });
+            observer.observe(canvas, { box: 'device-pixel-content-box' });
+            child.resizeObserved = true;
+        }
+        catch (e:Dynamic) {
+            child.devicePixelWidth = -1;
+            child.devicePixelHeight = -1;
+        }
+        win.addEventListener('resize', _ -> child.boundsDirty = true);
+
+        document.addEventListener('visibilitychange', function(_) {
+            if (child.closed)
+                return;
+            app.emitWindowEvent(document.hidden ? HIDDEN : SHOWN, timestamp(), child.id, 0, 0);
+            refreshChildFocus(child);
+            rescheduleFrame();
+        });
+        win.addEventListener('focus', _ -> refreshChildFocus(child));
+        win.addEventListener('blur', _ -> refreshChildFocus(child));
+
+        // The user closes the window: the app is told and decides (`destroyWindow()`),
+        // as with a window of the system. The window stays until then.
+        win.addEventListener('beforeunload', function(ev:js.html.Event) {
+            if (child.closed)
+                return;
+            ev.preventDefault();
+            untyped ev.returnValue = false;
+            app.emitWindowEvent(CLOSE, timestamp(), child.id, 0, 0);
+        });
+        // The window goes away whatever the app says
+        win.addEventListener('pagehide', function(_) {
+            if (child.closed)
+                return;
+            forgetChildWindow(child);
+            app.emitWindowEvent(CLOSE, timestamp(), child.id, 0, 0);
+        });
+
+        // Key events: those of the main window, with the id of this one
+
+        document.addEventListener('keydown', function(ev:js.html.KeyboardEvent) {
+            if (!child.closed)
+                withEventChild(child, () -> handleKeyDown(ev));
+        });
+        document.addEventListener('keyup', function(ev:js.html.KeyboardEvent) {
+            if (!child.closed)
+                withEventChild(child, () -> handleKeyUp(ev));
+        });
+        document.addEventListener('keypress', function(ev:js.html.KeyboardEvent) {
+            if (!child.closed)
+                withEventChild(child, () -> handleKeyPress(ev));
+        });
+
+        // Text typed in an editable element of this window (it must be created
+        // with `windowDocumentOf()`: an element of another document gets no
+        // input method here)
+        if (app.config.runtime.earlyTickOnInput) {
+            var handleText = function(ev:js.html.Event) {
+                if (!child.closed)
+                    withEventChild(child, () -> handleTextEventForEarlyTick(ev));
+            };
+            document.addEventListener('input', handleText);
+            document.addEventListener('compositionstart', handleText);
+            document.addEventListener('compositionend', handleText);
+        }
+
+        // Mouse events
+
+        canvas.addEventListener('contextmenu', handleContextMenu);
+
+        win.addEventListener('mousedown', function(ev:js.html.MouseEvent) handleChildMouseButton(child, ev, true));
+        win.addEventListener('mouseup', function(ev:js.html.MouseEvent) handleChildMouseButton(child, ev, false));
+        win.addEventListener('mousemove', function(ev:js.html.MouseEvent) handleChildMouseMove(child, ev));
+        canvas.addEventListener('wheel', function(ev:js.html.WheelEvent) handleChildWheel(child, ev), untyped { passive: false });
+
+        // Keyboard focus: the canvas takes it when the window is clicked, unless
+        // the user is typing into an element of the window
+        win.addEventListener('pointerdown', _ -> grabChildKeyboardFocus(child));
+
+    }
+
+    function grabChildKeyboardFocus(child:WebChildWindow):Void {
+
+        if (child.closed || !child.focusable)
+            return;
+        final active = child.document.activeElement;
+        if (active != null && untyped (active.isContentEditable || active.matches('input, textarea, select')))
+            return;
+        child.canvas.focus();
+
+    }
+
+    function refreshChildFocus(child:WebChildWindow):Void {
+
+        if (child.closed)
+            return;
+        final focused = !child.document.hidden && child.document.hasFocus();
+        if (focused != child.focused) {
+            child.focused = focused;
+            app.emitWindowEvent(focused ? FOCUS_GAINED : FOCUS_LOST, timestamp(), child.id, 0, 0);
+        }
+
+    }
+
+    /** What the page of a window cannot see by itself, told by the host. */
+    function handleChildHostEvent(child:WebChildWindow, event:String, x:Int, y:Int):Void {
+
+        if (child.closed)
+            return;
+        switch event {
+            case 'move':
+                app.emitWindowEvent(MOVED, timestamp(), child.id, x, y);
+            case 'minimize':
+                app.emitWindowEvent(MINIMIZED, timestamp(), child.id, 0, 0);
+            case 'maximize':
+                app.emitWindowEvent(MAXIMIZED, timestamp(), child.id, 0, 0);
+            case 'restore' | 'unmaximize':
+                app.emitWindowEvent(RESTORED, timestamp(), child.id, 0, 0);
+            case 'enter-full-screen':
+                app.emitWindowEvent(ENTER_FULLSCREEN, timestamp(), child.id, 0, 0);
+            case 'leave-full-screen':
+                app.emitWindowEvent(EXIT_FULLSCREEN, timestamp(), child.id, 0, 0);
+            case _:
+        }
+
+    }
+
+    // The canvas of a window fills it: the place of an event in the window is its place in the canvas
+
+    inline function childMouseX(child:WebChildWindow, ev:js.html.MouseEvent):Int {
+        return Math.floor(child.dpr * ev.clientX);
+    }
+
+    inline function childMouseY(child:WebChildWindow, ev:js.html.MouseEvent):Int {
+        return Math.floor(child.dpr * ev.clientY);
+    }
+
+    /** `syncRightButton()` for another window. */
+    function syncChildRightButton(child:WebChildWindow, ev:js.html.MouseEvent) {
+
+        if (!child.rightButtonDown)
+            return;
+
+        final buttons:Null<Int> = ev.buttons;
+        if (buttons != null && (buttons & 2) == 0) {
+            child.rightButtonDown = false;
+            app.input.emitMouseUp(childMouseX(child, ev), childMouseY(child, ev), 2, timestamp(), child.id);
+        }
+
+    }
+
+    function handleChildMouseButton(child:WebChildWindow, ev:js.html.MouseEvent, down:Bool) {
+
+        if (skipMouseEvents || child.closed)
+            return;
+
+        #if !clay_no_mouse_prevent_default
+        ev.preventDefault();
+        #end
+
+        if (ev.button == 2)
+            child.rightButtonDown = down;
+        else
+            syncChildRightButton(child, ev);
+
+        if (down)
+            app.input.emitMouseDown(childMouseX(child, ev), childMouseY(child, ev), ev.button, timestamp(), child.id);
+        else
+            app.input.emitMouseUp(childMouseX(child, ev), childMouseY(child, ev), ev.button, timestamp(), child.id);
+
+        earlyTick();
+
+    }
+
+    function handleChildMouseMove(child:WebChildWindow, ev:js.html.MouseEvent) {
+
+        if (skipMouseEvents || child.closed)
+            return;
+
+        noteEventForEarlyTick();
+
+        #if !clay_no_mouse_prevent_default
+        ev.preventDefault();
+        #end
+
+        syncChildRightButton(child, ev);
+
+        var movementX = ev.movementX == null ? 0 : ev.movementX;
+        var movementY = ev.movementY == null ? 0 : ev.movementY;
+        movementX = Math.floor(movementX * child.dpr);
+        movementY = Math.floor(movementY * child.dpr);
+
+        app.input.emitMouseMove(childMouseX(child, ev), childMouseY(child, ev), movementX, movementY, timestamp(), child.id);
+
+    }
+
+    function handleChildWheel(child:WebChildWindow, ev:js.html.WheelEvent) {
+
+        if (app.config.runtime.preventDefaultMouseWheel) {
+            ev.preventDefault();
+        }
+
+        if (skipMouseEvents || child.closed)
+            return;
+
+        noteEventForEarlyTick();
+
+        syncChildRightButton(child, ev);
+
+        wheelWindowId = child.id;
+
+        // As `handleWheel()`, with the time of the event on the clock of the main page
+        if (ev.deltaMode == 0 && (app.config.runtime.wheelResampling || wheelResampler != null)) {
+            if (wheelResampler == null)
+                wheelResampler = new clay.WheelResampler();
+            if (app.config.runtime.wheelResampling || wheelResampler.active) {
+                final arrival = timestamp();
+                var time = (ev.timeStamp + child.timeOffset) / 1000.0 - timestampStart;
+                if (!(time <= arrival + 0.05 && time >= arrival - 1.0))
+                    time = arrival;
+                if (wheelResampler.add(time, arrival, ev.deltaX, ev.deltaY))
+                    return;
+            }
+        }
+
+        emitWheel(ev.deltaX, ev.deltaY, ev.deltaMode == 1 ? 1 : 0);
+
+    }
+
+/// The windows by their id
+
+    /**
+     * The document of a window. Elements shown in a window, and those that take
+     * its text (an input method only works with an element of the document of
+     * the window that has the keyboard), are created with it. Null for a window
+     * that is not open.
+     */
+    public function windowDocumentOf(windowId:Int):js.html.HTMLDocument {
+
+        if (windowId == webWindowId)
+            return js.Browser.document;
+        var child = childWindow(windowId);
+        return child != null ? child.document : null;
+
+    }
+
+    /** The canvas a window shows: the WebGL canvas for the main one, a 2D canvas for another. */
+    public function windowCanvasOf(windowId:Int):js.html.CanvasElement {
+
+        if (windowId == webWindowId)
+            return window;
+        var child = childWindow(windowId);
+        return child != null ? child.canvas : null;
+
+    }
+
+    /** x, y, width, height of the content of a window on the desktop, then visible, minimized, maximized, focused, fullscreen (1 or 0), from the host. */
+    function hostWindowState(windowId:Int):Array<Int> {
+
+        var host = resolveWindowHost();
+        if (host == null || host.getChildWindowState == null || !windowExists(windowId))
+            return null;
+        return host.getChildWindowState(hostWindowName(windowId));
+
+    }
+
+    override function windowWidthOf(windowId:Int):Int {
+
+        var child = windowId != webWindowId ? childWindow(windowId) : null;
+        return child != null ? child.pixelWidth : windowWidth();
+
+    }
+
+    override function windowHeightOf(windowId:Int):Int {
+
+        var child = windowId != webWindowId ? childWindow(windowId) : null;
+        return child != null ? child.pixelHeight : windowHeight();
+
+    }
+
+    override function windowDevicePixelRatioOf(windowId:Int):Float {
+
+        var child = windowId != webWindowId ? childWindow(windowId) : null;
+        return child != null ? child.dpr : windowDevicePixelRatio();
+
+    }
+
+    override function windowPositionOf(windowId:Int, result:Array<Int>):Bool {
+
+        var state = hostWindowState(windowId);
+        if (state == null)
+            return false;
+        result[0] = state[0];
+        result[1] = state[1];
+        return true;
+
+    }
+
+    override function setWindowPositionOf(windowId:Int, x:Int, y:Int):Bool {
+
+        var host = resolveWindowHost();
+        if (host == null || host.setChildWindowPosition == null || !windowExists(windowId))
+            return false;
+        return host.setChildWindowPosition(hostWindowName(windowId), x, y) == true;
+
+    }
+
+    override function setWindowSizeOf(windowId:Int, width:Int, height:Int):Bool {
+
+        var host = resolveWindowHost();
+        if (host == null || host.setChildWindowSize == null || !windowExists(windowId))
+            return false;
+        return host.setChildWindowSize(hostWindowName(windowId), width, height) == true;
+
+    }
+
+    override function setWindowMinimumSizeOf(windowId:Int, width:Int, height:Int):Void {
+
+        var host = resolveWindowHost();
+        if (host != null && host.setChildWindowMinimumSize != null && windowExists(windowId))
+            host.setChildWindowMinimumSize(hostWindowName(windowId), width, height);
+
+    }
+
+    override function setWindowTitleOf(windowId:Int, title:String):Void {
+
+        if (windowId == webWindowId) {
+            setWindowTitle(title);
+            return;
+        }
+        var child = childWindow(windowId);
+        if (child == null)
+            return;
+        // The window takes the title of its document
+        child.document.title = title;
+        var host = resolveWindowHost();
+        if (host != null && host.setChildWindowTitle != null)
+            host.setChildWindowTitle(child.name, title);
+
+    }
+
+    override function showWindowOf(windowId:Int):Void {
+
+        var host = resolveWindowHost();
+        if (host != null && host.showChildWindow != null && windowExists(windowId))
+            host.showChildWindow(hostWindowName(windowId));
+
+    }
+
+    override function hideWindowOf(windowId:Int):Void {
+
+        var host = resolveWindowHost();
+        if (host != null && host.hideChildWindow != null && windowExists(windowId))
+            host.hideChildWindow(hostWindowName(windowId));
+
+    }
+
+    override function isWindowVisibleOf(windowId:Int):Bool {
+
+        var state = hostWindowState(windowId);
+        if (state != null)
+            return state[4] != 0 && state[5] == 0;
+        if (windowId == webWindowId)
+            return !js.Browser.document.hidden;
+        return false;
+
+    }
+
+    override function minimizeWindowOf(windowId:Int):Void {
+
+        var host = resolveWindowHost();
+        if (host != null && host.minimizeChildWindow != null && windowExists(windowId))
+            host.minimizeChildWindow(hostWindowName(windowId));
+
+    }
+
+    override function maximizeWindowOf(windowId:Int):Void {
+
+        var host = resolveWindowHost();
+        if (host != null && host.maximizeChildWindow != null && windowExists(windowId))
+            host.maximizeChildWindow(hostWindowName(windowId));
+
+    }
+
+    override function restoreWindowOf(windowId:Int):Void {
+
+        var host = resolveWindowHost();
+        if (host != null && host.restoreChildWindow != null && windowExists(windowId))
+            host.restoreChildWindow(hostWindowName(windowId));
+
+    }
+
+    override function isWindowMaximizedOf(windowId:Int):Bool {
+
+        var state = hostWindowState(windowId);
+        return state != null && state[6] != 0;
+
+    }
+
+    override function isWindowMinimizedOf(windowId:Int):Bool {
+
+        var state = hostWindowState(windowId);
+        return state != null && state[5] != 0;
+
+    }
+
+    override function isWindowFocusedOf(windowId:Int):Bool {
+
+        if (windowId == webWindowId)
+            return windowFocused;
+        var child = childWindow(windowId);
+        return child != null && child.focused;
+
+    }
+
+    override function activateWindowOf(windowId:Int):Void {
+
+        var host = resolveWindowHost();
+        if (host != null && host.focusChildWindow != null && windowExists(windowId))
+            host.focusChildWindow(hostWindowName(windowId));
+
+    }
+
+    override function setWindowFullscreenOf(windowId:Int, fullscreen:Bool):Bool {
+
+        var host = resolveWindowHost();
+        if (host == null || host.setChildWindowFullscreen == null) {
+            // In a browser the page asks for it itself
+            return windowId == webWindowId ? setWindowFullscreen(fullscreen) : false;
+        }
+        if (!windowExists(windowId))
+            return false;
+        return host.setChildWindowFullscreen(hostWindowName(windowId), fullscreen) == true;
+
+    }
+
+    /** The frame of a window of the browser is chosen when it opens (`WindowConfig.borderless`): does nothing. */
+    override function setWindowBorderlessOf(windowId:Int, borderless:Bool):Void {}
+
+    /**
+     * The title bar of a window of the browser is chosen when it opens
+     * (`WindowConfig.titleBarStyle`): only the place of its buttons changes here.
+     */
+    override function setWindowTitleBarStyleOf(windowId:Int, style:Int, buttonsX:Float, buttonsY:Float):Void {
+
+        var host = resolveWindowHost();
+        if (host != null && host.setChildWindowButtonPosition != null && windowExists(windowId) && style == 1)
+            host.setChildWindowButtonPosition(hostWindowName(windowId), buttonsX, buttonsY);
+
+    }
+
+    /**
+     * The regions that move a window, as elements over its canvas that the host
+     * reads (`-webkit-app-region: drag`, and `no-drag` for the regions that take
+     * the clicks over a draggable one: later regions over earlier ones). No
+     * element takes the mouse in the page. Resize regions are left to the system.
+     * For the main window, see `setWindowHitRegions()`.
+     */
+    override function setWindowHitRegionsOf(windowId:Int, regions:Array<Float>):Void {
+
+        if (windowId == webWindowId) {
+            setWindowHitRegions(regions);
+            return;
+        }
+        var child = childWindow(windowId);
+        if (child == null)
+            return;
+
+        var document = child.document;
+        if (child.hitRegionsElement == null) {
+            if (regions.length == 0)
+                return;
+            var container = document.createElement('div');
+            container.id = 'clay-hit-regions';
+            container.style.position = 'fixed';
+            container.style.left = '0';
+            container.style.top = '0';
+            container.style.width = '0';
+            container.style.height = '0';
+            container.style.pointerEvents = 'none';
+            container.style.zIndex = '10';
+            document.body.appendChild(container);
+            child.hitRegionsElement = container;
+        }
+
+        final children = child.hitRegionsElement.children;
+        var count = 0;
+        var i = 0;
+        while (i + 4 < regions.length) {
+            final kind = Std.int(regions[i + 4]);
+            final region = kind == 1 ? 'drag' : 'no-drag';
+            var element:js.html.Element = count < children.length ? children[count] : null;
+            if (element == null) {
+                element = document.createElement('div');
+                element.style.position = 'absolute';
+                element.style.pointerEvents = 'none';
+                child.hitRegionsElement.appendChild(element);
+            }
+            element.style.left = regions[i] + 'px';
+            element.style.top = regions[i + 1] + 'px';
+            element.style.width = regions[i + 2] + 'px';
+            element.style.height = regions[i + 3] + 'px';
+            element.style.setProperty('-webkit-app-region', region);
+            count++;
+            i += 5;
+        }
+        while (children.length > count) {
+            child.hitRegionsElement.removeChild(children[children.length - 1]);
+        }
+
+    }
+
+    /** A window of the browser has no menu of the system to show: does nothing. */
+    override function showWindowMenuOf(windowId:Int, x:Float, y:Float):Void {}
+
+    override function windowDisplayUsableBoundsOf(windowId:Int, result:Array<Int>):Bool {
+
+        var host = resolveWindowHost();
+        if (host == null || host.getChildWindowWorkArea == null || !windowExists(windowId))
+            return false;
+        var area:Array<Int> = host.getChildWindowWorkArea(hostWindowName(windowId));
+        if (area == null)
+            return false;
+        for (i in 0...4)
+            result[i] = area[i];
+        return true;
+
+    }
+
+    override function globalMousePosition(result:Array<Float>):Bool {
+
+        var host = resolveWindowHost();
+        if (host == null || host.getCursorScreenPoint == null)
+            return false;
+        var point:Array<Float> = host.getCursorScreenPoint();
+        if (point == null)
+            return false;
+        result[0] = point[0];
+        result[1] = point[1];
+        return true;
+
+    }
+
+    /**
+     * Nothing to ask for: while a button is down, the browser keeps giving the
+     * mouse events to the window it went down in, outside of it too. True where
+     * windows can be opened.
+     */
+    override function captureMouse(enabled:Bool):Bool {
+
+        return resolveWindowHost() != null;
+
+    }
+
+    /**
+     * The host does not know which window is in front of which: it answers
+     * from the order in which they last got the keyboard, and never a window
+     * that does not take it (`WindowConfig.focusable` false).
+     */
+    override function windowIdAtGlobalPoint(x:Float, y:Float):Int {
+
+        var host = resolveWindowHost();
+        if (host == null || host.childWindowAtPoint == null)
+            return -1;
+        var name:String = host.childWindowAtPoint(x, y);
+        if (name == null)
+            return -1;
+        if (name == 'main')
+            return webWindowId;
+        for (i in 0...childWindows.length) {
+            if (childWindows[i].name == name)
+                return childWindows[i].id;
+        }
+        return -1;
+
+    }
+
+    override function displays(result:Array<Float>):Int {
+
+        var host = resolveWindowHost();
+        if (host == null || host.getDisplays == null)
+            return 0;
+        var values:Array<Float> = host.getDisplays();
+        if (values == null)
+            return 0;
+        for (i in 0...values.length)
+            result[i] = values[i];
+        return Std.int(values.length / 5);
+
+    }
+
 /// Helpers
 
     inline public static function timestamp():Float {
@@ -2311,6 +3604,66 @@ class WebRuntime extends clay.base.BaseRuntime {
         };
 
     }
+
+}
+
+/** A window opened with `WebRuntime.createWindow()`. */
+private class WebChildWindow {
+
+    public var id:Int = -1;
+
+    /** The name the window was opened with, which the host knows it by */
+    public var name:String = null;
+
+    public var win:js.html.Window = null;
+
+    public var document:js.html.HTMLDocument = null;
+
+    /** The canvas that fills the window, and its 2D context: what was drawn for the window is copied to it */
+    public var canvas:js.html.CanvasElement = null;
+
+    public var context:js.html.CanvasRenderingContext2D = null;
+
+    /** Size of the canvas, in pixels */
+    public var pixelWidth:Int = 0;
+
+    public var pixelHeight:Int = 0;
+
+    public var cssWidth:Float = 0;
+
+    public var cssHeight:Float = 0;
+
+    public var dpr:Float = 1.0;
+
+    /** Exact size of the canvas box in device pixels when the browser reports it, or -1 */
+    public var devicePixelWidth:Int = -1;
+
+    public var devicePixelHeight:Int = -1;
+
+    /** Whether the size of the window may have changed since it was last read */
+    public var boundsDirty:Bool = true;
+
+    public var resizeObserved:Bool = false;
+
+    /** What to add to a time given by this window (milliseconds) to get it on the clock of the main page */
+    public var timeOffset:Float = 0;
+
+    public var transparent:Bool = false;
+
+    public var focusable:Bool = true;
+
+    public var focused:Bool = false;
+
+    /** Whether the window is closed, or was asked to close */
+    public var closed:Bool = false;
+
+    /** See `WebRuntime.rightButtonDown` */
+    public var rightButtonDown:Bool = false;
+
+    /** The elements of the regions that move the window (see `WebRuntime.setWindowHitRegionsOf()`) */
+    public var hitRegionsElement:js.html.Element = null;
+
+    public function new() {}
 
 }
 
