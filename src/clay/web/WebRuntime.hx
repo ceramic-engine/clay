@@ -915,6 +915,9 @@ class WebRuntime extends clay.base.BaseRuntime {
         // System theme (prefers-color-scheme)
         setupSystemTheme();
 
+        // Files dropped on the page (inside Electron)
+        setupFileDrop(js.Browser.window, webWindowId);
+
         // Key events
 
         js.Browser.document.addEventListener('keydown',  handleKeyDown);
@@ -2389,6 +2392,60 @@ class WebRuntime extends clay.base.BaseRuntime {
 // whatever reads the place or the size of the canvas in the page still gets
 // the main window. With no other window open, the canvas is as it always was.
 
+    /** `require('electron').webUtils` when the page runs inside Electron, looked for once. */
+    var electronWebUtils:Dynamic = null;
+
+    var electronWebUtilsResolved:Bool = false;
+
+    /**
+     * Files dropped on a window of the page are given to the app with their
+     * paths (`events.filesDropped`), which only Electron tells: in a browser
+     * nothing is listened to, and a drop does what it did.
+     */
+    function setupFileDrop(win:js.html.Window, windowId:Int):Void {
+
+        if (!electronWebUtilsResolved) {
+            electronWebUtilsResolved = true;
+            if (js.Browser.navigator.userAgent.toLowerCase().indexOf(' electron/') != -1) {
+                try {
+                    var found:Dynamic = js.Syntax.code("require('electron').webUtils");
+                    if (found != null && found.getPathForFile != null)
+                        electronWebUtils = found;
+                }
+                catch (e:Dynamic) {}
+            }
+        }
+        if (electronWebUtils == null)
+            return;
+
+        inline function hasFiles(ev:js.html.DragEvent):Bool {
+            return ev.dataTransfer != null && ev.dataTransfer.types != null && ev.dataTransfer.types.indexOf('Files') != -1;
+        }
+
+        // (without this the drop is refused, or the window loads the file)
+        win.addEventListener('dragover', function(ev:js.html.DragEvent) {
+            if (hasFiles(ev))
+                ev.preventDefault();
+        });
+        win.addEventListener('drop', function(ev:js.html.DragEvent) {
+            if (!hasFiles(ev))
+                return;
+            ev.preventDefault();
+            var paths:Array<String> = [];
+            var files = ev.dataTransfer.files;
+            for (i in 0...files.length) {
+                var path:String = electronWebUtils.getPathForFile(files.item(i));
+                if (path != null && path != '')
+                    paths.push(path);
+            }
+            if (paths.length > 0) {
+                app.throttle.markActive();
+                app.events.filesDropped(paths, windowId);
+            }
+        });
+
+    }
+
     /** `windowHost`, looked for once: the exports of the Ceramic runner when the page runs in it. */
     function resolveWindowHost():Dynamic {
 
@@ -2396,9 +2453,21 @@ class WebRuntime extends clay.base.BaseRuntime {
             windowHostResolved = true;
             if (windowHost == null && js.Browser.navigator.userAgent.toLowerCase().indexOf(' electron/') != -1) {
                 try {
-                    var found:Dynamic = js.Syntax.code("require('@electron/remote').require('./app.js')");
-                    if (found != null && found.prepareChildWindow != null)
+                    var remote:Dynamic = js.Syntax.code("require('@electron/remote')");
+                    var found:Dynamic = remote.require('./app.js');
+                    if (found != null && found.forWindow != null) {
+                        // The app may have several windows like this one, each with its
+                        // own page: the functions of the host bound to this window
+                        var bound:Dynamic = found.forWindow(remote.getCurrentWebContents().id);
+                        if (bound != null)
+                            found = bound;
+                    }
+                    if (found != null && found.prepareChildWindow != null) {
                         windowHost = found;
+                        var prefix:Null<String> = found.childWindowPrefix;
+                        if (prefix != null)
+                            hostWindowPrefix = prefix;
+                    }
                 }
                 catch (e:Dynamic) {}
             }
@@ -2407,10 +2476,18 @@ class WebRuntime extends clay.base.BaseRuntime {
 
     }
 
+    /**
+     * What the host asks to put in the names of the windows this page opens:
+     * a name given to `window.open()` is known to the whole application in
+     * Electron, and an app may have several pages like this one that open
+     * windows (empty for the first one).
+     */
+    var hostWindowPrefix:String = '';
+
     /** The name the host knows a window by. */
     inline function hostWindowName(windowId:Int):String {
 
-        return windowId == webWindowId ? 'main' : 'clay-window-' + windowId;
+        return windowId == webWindowId ? 'main' : 'clay-window-' + hostWindowPrefix + windowId;
 
     }
 
@@ -3007,6 +3084,8 @@ class WebRuntime extends clay.base.BaseRuntime {
         });
         win.addEventListener('focus', _ -> refreshChildFocus(child));
         win.addEventListener('blur', _ -> refreshChildFocus(child));
+
+        setupFileDrop(win, child.id);
 
         // The user closes the window: the app is told and decides (`destroyWindow()`),
         // as with a window of the system. The window stays until then.

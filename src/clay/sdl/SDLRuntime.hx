@@ -415,9 +415,21 @@ class SDLRuntime extends clay.base.BaseRuntime {
 
     }
 
+    #if ((mac || windows || linux) && !(ios || tvos || android))
+    /**
+     * The working directory the app was started from, before the runtime
+     * changed it to the folder of the app (`initCwd`).
+     */
+    public static var launchCwd(default, null):String = null;
+    #end
+
     function initCwd() {
 
         var appPath = app.io.appPath();
+
+        #if ((mac || windows || linux) && !(ios || tvos || android))
+        if (launchCwd == null) launchCwd = Sys.getCwd();
+        #end
 
         Log.debug('Runtime / init with app path $appPath');
         if (appPath != null && appPath != '' && appPath.indexOf('://') == -1) {
@@ -1724,6 +1736,65 @@ class SDLRuntime extends clay.base.BaseRuntime {
     }
     #end
 
+    #if ((mac || windows || linux) && !(ios || tvos || android))
+
+    /** The files of the drop being received (between `SDL_EVENT_DROP_BEGIN` and `SDL_EVENT_DROP_COMPLETE`). */
+    var droppedFiles:Array<String> = null;
+
+    /** The files handed to the app with no window by the events read so far (see `flushAppDroppedFiles`). */
+    var appDroppedFiles:Array<String> = null;
+
+    /**
+     * Files dropped on a window, or handed to the app by the system (on
+     * macOS, SDL makes the same events of a file opened with the app from
+     * the Finder, dropped on its Dock icon or given with `open -a`, with no
+     * window then): SDL sends one event for each file, then one that ends
+     * the drop, which is when `events.filesDropped` gets them all. The
+     * system hands several files over one by one, each as a drop of its
+     * own: those are told together once the events at hand were read.
+     */
+    function handleDropEvent(e:SDLEvent):Void {
+
+        final type:Int = e.type;
+        if (type == SDL.SDL_EVENT_DROP_BEGIN) {
+            droppedFiles = [];
+        }
+        else if (type == SDL.SDL_EVENT_DROP_FILE) {
+            final path = e.dropData;
+            if (path != null) {
+                if (droppedFiles == null) droppedFiles = [];
+                droppedFiles.push(path);
+            }
+        }
+        else if (type == SDL.SDL_EVENT_DROP_COMPLETE) {
+            final paths = droppedFiles;
+            droppedFiles = null;
+            if (paths != null && paths.length > 0) {
+                final windowId:Int = Std.int(e.dropWindowID);
+                if (windowId == 0) {
+                    if (appDroppedFiles == null) appDroppedFiles = paths;
+                    else for (path in paths) appDroppedFiles.push(path);
+                }
+                else {
+                    app.throttle.markActive();
+                    app.events.filesDropped(paths, windowId);
+                }
+            }
+        }
+
+    }
+
+    function flushAppDroppedFiles():Void {
+
+        final paths = appDroppedFiles;
+        appDroppedFiles = null;
+        app.throttle.markActive();
+        app.events.filesDropped(paths, 0);
+
+    }
+
+    #end
+
     var pendingFileDialogs:Array<{id:Int, done:(paths:Array<String>, error:String)->Void}> = [];
 
     /**
@@ -2245,9 +2316,19 @@ class SDLRuntime extends clay.base.BaseRuntime {
                     handleSystemThemeChange();
                 }
 
+                #if ((mac || windows || linux) && !(ios || tvos || android))
+                if (e.type == SDL.SDL_EVENT_DROP_FILE || e.type == SDL.SDL_EVENT_DROP_BEGIN || e.type == SDL.SDL_EVENT_DROP_COMPLETE) {
+                    handleDropEvent(e);
+                }
+                #end
+
                 currentSdlEvent = null;
 
             }
+
+            #if ((mac || windows || linux) && !(ios || tvos || android))
+            if (appDroppedFiles != null) flushAppDroppedFiles();
+            #end
 
             #if (mac && !ios)
             // Scroll events without deltas that came after the last wheel event

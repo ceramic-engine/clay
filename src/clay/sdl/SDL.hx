@@ -368,6 +368,21 @@ abstract SDLEvent(SDLEventPointer) {
         return untyped __cpp__("::String({0}.ptr->text.text)", this);
     }
 
+    // Drop events
+    /** The window of a drop event, 0 when it is not about a window. */
+    @:keep
+    public var dropWindowID(get, never):SDLWindowID;
+    inline function get_dropWindowID():SDLWindowID {
+        return untyped __cpp__("{0}.ptr->drop.windowID", this);
+    }
+
+    /** The file (or the text) of a drop event, copied: SDL frees its own string. `null` when the event has none. */
+    @:keep
+    public var dropData(get, never):String;
+    inline function get_dropData():String {
+        return untyped __cpp__("({0}.ptr->drop.data != NULL ? ::String::create({0}.ptr->drop.data) : ::String())", this);
+    }
+
     // Gamepad events
     @:keep
     public var gdeviceWhich(get, never):SDLJoystickID;

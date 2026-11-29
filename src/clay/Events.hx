@@ -79,6 +79,16 @@ class Events {
     public function audioEvent(event:AudioEvent, handle:AudioHandle):Void {}
 
     /**
+     * Files were dropped on a window of the app (`windowId`), or handed to the
+     * app by the system with no window (`windowId` is 0 then: on macOS, a file
+     * opened with the app from the Finder or dropped on its Dock icon,
+     * `open -a App path`, at launch or while the app runs). `paths`: the
+     * absolute paths, a new array. Desktop only (and a web page inside
+     * Electron, for what is dropped on its windows).
+     */
+    public function filesDropped(paths:Array<String>, windowId:Int):Void {}
+
+    /**
      * The light or dark theme of the system changed (see
      * `runtime.isSystemThemeDark`).
      */
