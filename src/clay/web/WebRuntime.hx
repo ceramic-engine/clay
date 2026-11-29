@@ -3595,6 +3595,15 @@ class WebRuntime extends clay.base.BaseRuntime {
 
     }
 
+    override function setWindowIgnoresMouseOf(windowId:Int, ignores:Bool):Void {
+
+        var host = resolveWindowHost();
+        if (host == null || host.setChildWindowIgnoresMouse == null || windowId == webWindowId || !windowExists(windowId))
+            return;
+        host.setChildWindowIgnoresMouse(hostWindowName(windowId), ignores);
+
+    }
+
     override function globalMousePosition(result:Array<Float>):Bool {
 
         var host = resolveWindowHost();
@@ -3622,8 +3631,9 @@ class WebRuntime extends clay.base.BaseRuntime {
 
     /**
      * The host does not know which window is in front of which: it answers
-     * from the order in which they last got the keyboard, and never a window
-     * that does not take it (`WindowConfig.focusable` false).
+     * from the order in which they last got the keyboard, and never a tool
+     * window that does not take it (`WindowConfig.utility` with `focusable`
+     * false), as on native builds.
      */
     override function windowIdAtGlobalPoint(x:Float, y:Float):Int {
 

@@ -321,6 +321,15 @@ class SDLRuntime extends clay.base.BaseRuntime {
         SDL.setHint(SDL.SDL_HINT_MAC_USE_GCMOUSE, "0");
         #end
 
+        #if (linux && !android && clay_sdl_prefer_x11)
+        // X11 first (through XWayland on a Wayland session), Wayland when
+        // there is no X server: an app with several windows needs to know
+        // where its windows and the pointer are on the desktop, which
+        // Wayland does not tell. The SDL_VIDEO_DRIVER environment variable
+        // still wins over this.
+        SDL.setHint(SDL.SDL_HINT_VIDEO_DRIVER, "x11,wayland");
+        #end
+
         // Init value pointers
         _sdlEvent = untyped __cpp__('new SDL_Event()');
         _sdlSize = untyped __cpp__('new ::linc::sdl::SDLSize()');
@@ -3163,6 +3172,13 @@ class SDLRuntime extends clay.base.BaseRuntime {
 
         final extra = extraWindowOf(windowId);
         return extra != null ? sdlWindowDevicePixelRatio(extra.window) : windowDevicePixelRatio();
+
+    }
+
+    override public function windowDesktopScaleOf(windowId:Int):Float {
+
+        final extra = extraWindowOf(windowId);
+        return extra != null ? sdlWindowDesktopScale(extra.window) : windowDesktopScale();
 
     }
 

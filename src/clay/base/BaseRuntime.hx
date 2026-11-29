@@ -253,6 +253,24 @@ class BaseRuntime {
     }
 
     /**
+     * Whether the mouse goes through a window to what is under it (the
+     * window that shows a drag under the pointer). Does nothing where the
+     * system cannot, and for the main window.
+     */
+    public function setWindowIgnoresMouseOf(windowId:Int, ignores:Bool):Void {}
+
+    /**
+     * Number of desktop units (the unit of `windowPositionOf`) per logical
+     * unit of the size of a window: 1 where the system counts in points,
+     * the scale of the display the window is on where it counts in pixels.
+     */
+    public function windowDesktopScaleOf(windowId:Int):Float {
+
+        return 1.0;
+
+    }
+
+    /**
      * Where the pointer is on the desktop, in the units of the desktop:
      * `result[0]` and `result[1]`. False when the system does not tell
      * (Wayland).
