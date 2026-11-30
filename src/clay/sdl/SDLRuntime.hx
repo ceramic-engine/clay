@@ -11,7 +11,6 @@ import cpp.NativeArray;
 import cpp.UInt16;
 import cpp.UInt32;
 import cpp.UInt64;
-import haxe.atomic.AtomicBool;
 import haxe.io.Path;
 import sys.FileSystem;
 import timestamp.Timestamp;
@@ -80,7 +79,11 @@ class SDLRuntime extends clay.base.BaseRuntime {
     var windowFocused:Bool = true;
 
     #if (ios || tvos || android)
-    var mobileInBackground:AtomicBool = new AtomicBool(false);
+    // A plain field: it is written and read on the main thread only (SDL sends
+    // the lifecycle events from there on iOS and on Android). It was a
+    // `haxe.atomic.AtomicBool`, which on hxcpp points into an array nothing
+    // references: after a collection it read and wrote memory of other objects.
+    var mobileInBackground:Bool = false;
     #end
 
     var gamepads:haxe.ds.IntMap<SDLGamepadPointer>;
@@ -1966,7 +1969,7 @@ class SDLRuntime extends clay.base.BaseRuntime {
         #if android
         // Paused: SDL has put the GL context aside, and lets one more frame run before
         // it blocks the loop. There is no surface to present to.
-        if (mobileInBackground.load()) return;
+        if (mobileInBackground) return;
         #end
 
         // The swap can block in the driver until vsync, without ever
@@ -2197,7 +2200,7 @@ class SDLRuntime extends clay.base.BaseRuntime {
         var gate = drawableWaitGate;
         if (!render.waitDrawableFirst || !render.vsync || !gate.active || app.hasShutdown || !app.config.runtime.autoSwap) return;
         #if ios
-        if (mobileInBackground.load()) return;
+        if (mobileInBackground) return;
         #end
 
         syncPacingConfig();
@@ -2478,7 +2481,7 @@ class SDLRuntime extends clay.base.BaseRuntime {
 
                 #if ios
                 // iOS doesn't like it when we send GPU commands when app is in background
-                if (!mobileInBackground.load()) {
+                if (!mobileInBackground) {
                 #end
                     if (doUpdate && !skipped) {
                         #if clay_present_probe
@@ -4362,10 +4365,10 @@ class SDLRuntime extends clay.base.BaseRuntime {
                 type = WILL_ENTER_BACKGROUND;
             case SDL.SDL_EVENT_DID_ENTER_BACKGROUND:
                 type = DID_ENTER_BACKGROUND;
-                mobileInBackground.store(true);
+                mobileInBackground = true;
             case SDL.SDL_EVENT_WILL_ENTER_FOREGROUND:
                 type = WILL_ENTER_FOREGROUND;
-                mobileInBackground.store(false);
+                mobileInBackground = false;
             case SDL.SDL_EVENT_DID_ENTER_FOREGROUND:
                 type = DID_ENTER_FOREGROUND;
             case _:

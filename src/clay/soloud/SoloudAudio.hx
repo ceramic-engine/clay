@@ -217,7 +217,31 @@ class SoloudAudio extends clay.base.BaseAudio {
 
     }
 
-    // TODO destroy bus filter
+    /**
+     * Takes the filter set with `createBusFilter()` off the given bus.
+     *
+     * The engine destroys the filter instance of the bus while holding its
+     * audio mutex: once this returns, the audio thread is not inside the
+     * filter function of that bus and does not call it anymore. `destroyFunc`
+     * is called on the calling thread, before this returns.
+     *
+     * Only call it for a bus that got a filter with `createBusFilter()`.
+     */
+    public function destroyBusFilter(busIndex:Int):Void {
+
+        if (!enabled) return;
+        if (busIndex < 0 || busIndex >= bussesByIndex.length) return;
+
+        final soloudBus = bussesByIndex[busIndex];
+        if (soloudBus == null) return;
+
+        var bus = soloudBus.bus;
+        bus.setFilter(0, untyped __cpp__('NULL'));
+
+        // Nothing refers to the filter anymore: the bus forgot it and its instance is gone
+        Soloud.destroyFilterFunction(busIndex);
+
+    }
 
     function _play(source:AudioSource, volume:Float, paused:Bool, loop:Bool, busIndex:Int):AudioHandle {
 
