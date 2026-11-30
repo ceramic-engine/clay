@@ -7,6 +7,17 @@ class SoloudBus {
 
     @:unreflective public var bus(default, null):Bus;
 
+    /**
+     * The voice handle of this bus: the one it got when it started playing,
+     * on the engine for the master bus, on the master bus for the others.
+     */
+    public var soloudHandle:Int = -1;
+
+    /**
+     * The volume of this bus, applied after its filters
+     */
+    public var volume:Float = 1.0;
+
     public function new() {
         this.bus = Bus.create();
     }

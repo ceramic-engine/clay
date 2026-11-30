@@ -17,7 +17,12 @@ typedef AudioWorkletNode = Dynamic;
 private typedef WebAudioBus = {
     ready:Bool,
     index:Int,
+    // What plays on the bus connects to `gainNode` (its input, always at 1).
+    // `outputNode` carries the volume of the bus, after its worklet if any:
+    // gainNode -> (worklet) -> outputNode -> master bus input, or the
+    // destination for the master bus itself
     gainNode:js.html.audio.GainNode,
+    outputNode:js.html.audio.GainNode,
     ?workletNode:AudioWorkletNode,
     ?silentSource:js.html.audio.ConstantSourceNode,
     volume:Float,
@@ -56,6 +61,12 @@ class WebAudio extends clay.base.BaseAudio {
 
     static inline var HALF_PI:Float = 1.5707;
     static inline var DEFAULT_BUS:Int = 0;
+
+    /**
+     * The bus every other bus plays into: a filter or a volume set on it
+     * applies to everything that is heard.
+     */
+    public static inline var MASTER_BUS:Int = DEFAULT_BUS;
     public static inline var MAX_WORKLET_PARAMS:Int = 128;
 
     var suspended:Bool = false;
@@ -177,6 +188,7 @@ class WebAudio extends clay.base.BaseAudio {
             }
 
             bus.gainNode.disconnect();
+            bus.outputNode.disconnect();
         }
         busses.clear();
         context.close();
@@ -195,13 +207,25 @@ class WebAudio extends clay.base.BaseAudio {
         }
 
         var gainNode = context.createGain();
-        gainNode.gain.value = volume;
-        gainNode.connect(context.destination);
+        gainNode.gain.value = 1.0;
+
+        var outputNode = context.createGain();
+        outputNode.gain.value = volume;
+        gainNode.connect(outputNode);
+
+        if (index == MASTER_BUS) {
+            outputNode.connect(context.destination);
+        }
+        else {
+            // Every other bus plays on the master bus
+            outputNode.connect(getBusGainNode(MASTER_BUS));
+        }
 
         var bus:WebAudioBus = {
             ready: false,
             index: index,
             gainNode: gainNode,
+            outputNode: outputNode,
             workletNode: null,
             silentSource: null,
             volume: volume,
@@ -241,23 +265,31 @@ class WebAudio extends clay.base.BaseAudio {
         }
 
         bus.gainNode.disconnect();
+        bus.outputNode.disconnect();
         busses.remove(index);
 
         Log.debug('Audio / Destroyed bus $index');
     }
 
+    /**
+     * Sets the volume of a bus, applied after the filters of that bus. The
+     * volume of the master bus (`MASTER_BUS`) applies to every sound.
+     */
     public function setBusVolume(busIndex:Int, volume:Float):Void {
+        if (!enabled) return;
+        if (busIndex < 0) return;
+        getBusGainNode(busIndex); // Creates the bus if needed
         var bus = busses.get(busIndex);
         if (bus == null) return;
 
         bus.volume = volume;
-        bus.gainNode.gain.value = volume;
-        Log.debug('Audio / Set bus $busIndex volume to $volume');
+        if (bus.active)
+            bus.outputNode.gain.value = volume;
     }
 
     public function getBusVolume(busIndex:Int):Float {
         var bus = busses.get(busIndex);
-        return bus != null ? bus.volume : 0.0;
+        return bus != null ? bus.volume : 1.0;
     }
 
     public function setBusActive(busIndex:Int, active:Bool):Void {
@@ -265,7 +297,7 @@ class WebAudio extends clay.base.BaseAudio {
         if (bus == null) return;
 
         bus.active = active;
-        bus.gainNode.gain.value = active ? bus.volume : 0.0;
+        bus.outputNode.gain.value = active ? bus.volume : 0.0;
         Log.debug('Audio / Set bus $busIndex active: $active');
     }
 
@@ -347,12 +379,12 @@ class WebAudio extends clay.base.BaseAudio {
             // Connect the audio chain:
             // 1. Bus gain node -> sumGain
             // 2. Silent source -> merger -> sumGain (stereo)
-            // 3. sumGain -> worklet -> destination
+            // 3. sumGain -> worklet -> output of the bus (its volume)
             bus.gainNode.disconnect();
             bus.gainNode.connect(sumGain);
             merger.connect(sumGain);
             sumGain.connect(workletNode);
-            workletNode.connect(context.destination);
+            workletNode.connect(bus.outputNode);
 
             // Start the silent source to keep worklet active
             silentSource.start();
@@ -393,7 +425,7 @@ class WebAudio extends clay.base.BaseAudio {
         } catch (error:Dynamic) {
             Log.error('Audio / Failed to create worklet node: $error');
             // Restore direct connection on failure
-            bus.gainNode.connect(context.destination);
+            bus.gainNode.connect(bus.outputNode);
             return false;
         }
     }
@@ -413,7 +445,7 @@ class WebAudio extends clay.base.BaseAudio {
 
         // Restore direct connection
         bus.gainNode.disconnect();
-        bus.gainNode.connect(context.destination);
+        bus.gainNode.connect(bus.outputNode);
         bus.workletNode = null;
 
         Log.debug('Audio / Detached worklet from bus $busIndex');
@@ -739,14 +771,21 @@ class WebAudio extends clay.base.BaseAudio {
             return;
         }
         if (sound.state != PAUSED && (sound.state != PLAYING || positionOf(sound.handle) + 0.1 >= sound.source.getDuration())) {
-            destroySound(sound);
+            if (sound.state == PLAYING && instances.get(sound.handle) == sound) {
+                // The sound reached its end by itself
+                emitAudioEvent(END, sound.handle);
+            }
+            // A listener of the event may have stopped it already
+            if (sound.state != STOPPED) {
+                destroySound(sound);
+                sound.state = STOPPED;
+            }
         }
     }
 
     function destroySound(sound:WebSound) {
-        if (sound.source != null && instances.exists(sound.handle) && positionOf(sound.handle) + 0.1 >= sound.source.getDuration()) {
-            emitAudioEvent(END, sound.handle);
-        }
+        // No END event here: it is only emitted when a sound reaches its end
+        // by itself (see `soundEnded()`), not when it is stopped
 
         if (sound.bufferNode != null) {
             sound.bufferNode.stop();
@@ -931,6 +970,37 @@ class WebAudio extends clay.base.BaseAudio {
         if (sound == null) return false;
 
         return sound.loop;
+    }
+
+    /**
+     * Changes whether a sound that is playing or paused loops
+     */
+    public function setLoop(handle:AudioHandle, loop:Bool):Void {
+        var sound = soundOf(handle);
+        if (sound == null) return;
+        if (sound.loop == loop) return;
+
+        // The position before the change: a looping sound wraps it
+        var position = positionOf(handle);
+
+        sound.loop = loop;
+
+        if (sound.bufferNode != null) {
+            sound.bufferNode.loop = loop;
+        }
+        if (sound.mediaElem != null) {
+            sound.mediaElem.loop = loop;
+        }
+        else {
+            switch sound.state {
+                case PAUSED:
+                    sound.timePause = position;
+                case PLAYING:
+                    sound.timeResume = position;
+                    sound.timeResumeAppTime = Runtime.timestamp();
+                default:
+            }
+        }
     }
 
     public function instanceOf(handle:AudioHandle):AudioInstance {

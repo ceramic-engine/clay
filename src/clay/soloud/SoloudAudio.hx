@@ -53,6 +53,14 @@ class SoloudAudio extends clay.base.BaseAudio {
 
     var bussesByIndex:Array<SoloudBus> = [];
 
+    /**
+     * The bus every other bus plays into: a filter or a volume set on it
+     * applies to everything that is heard.
+     */
+    public static inline var MASTER_BUS:Int = 0;
+
+    var endedHandles:Array<Int> = [];
+
     override public function new(app:Clay) {
 
         super(app);
@@ -101,13 +109,16 @@ class SoloudAudio extends clay.base.BaseAudio {
         // instance it plays on, which must still exist (destroyed first, the
         // app crashed here when it quit after a sound was played, and the
         // system took seconds to end the process)
-        for (i in 0...bussesByIndex.length) {
+        // The master bus last: the other busses play on it
+        var i = bussesByIndex.length - 1;
+        while (i >= 0) {
             final soloudBus = bussesByIndex[i];
             if (soloudBus != null) {
                 bussesByIndex[i] = null;
                 soloudBus.bus.stop();
                 soloudBus.destroy();
             }
+            i--;
         }
 
         soloud.deinit();
@@ -145,6 +156,24 @@ class SoloudAudio extends clay.base.BaseAudio {
                                 }
                             }
                         }
+                }
+            }
+            else if (sound.state == PLAYING && !soloud.isValidVoiceHandle(sound.soloudHandle)) {
+                // The engine dropped the voice: the sound reached its end
+                endedHandles.push(handle);
+            }
+        }
+
+        // Ended sounds are handled once the loop above is done: it changes `handles`
+        while (endedHandles.length > 0) {
+            var handle = endedHandles[endedHandles.length - 1];
+            endedHandles.resize(endedHandles.length - 1);
+            var sound = soundOf(handle);
+            if (sound != null) {
+                emitAudioEvent(END, handle);
+                // A listener of the event may have stopped it already
+                if (soundOf(handle) == sound) {
+                    destroySound(sound);
                 }
             }
         }
@@ -302,9 +331,77 @@ class SoloudAudio extends clay.base.BaseAudio {
             soloudBus = new SoloudBus();
             bussesByIndex[busIndex] = soloudBus;
             final _bus = soloudBus.bus;
-            soloud.play(untyped _bus);
+            if (busIndex == MASTER_BUS) {
+                soloudBus.soloudHandle = soloud.play(untyped _bus);
+            }
+            else {
+                // Every other bus plays on the master bus, at full level
+                // on both channels: the engine pans what it plays with a
+                // constant power law, which takes 3 dB off a centered voice.
+                // That is right once (the master bus on the engine, as
+                // busses always played), not once more for a bus inside it.
+                final _master = resolveBus(MASTER_BUS).bus;
+                soloudBus.soloudHandle = _master.play(untyped _bus);
+                soloud.setPanAbsolute(soloudBus.soloudHandle, 1.0, 1.0);
+            }
         }
         return soloudBus;
+
+    }
+
+    /**
+     * Sets the volume of a bus, applied after the filters of that bus. The
+     * volume of the master bus (`MASTER_BUS`) applies to every sound.
+     */
+    public function setBusVolume(busIndex:Int, volume:Float):Void {
+
+        if (!enabled) return;
+        if (busIndex < 0) return;
+
+        final soloudBus = resolveBus(busIndex);
+        soloudBus.volume = volume;
+        soloud.setVolume(soloudBus.soloudHandle, volume);
+
+    }
+
+    public function getBusVolume(busIndex:Int):Float {
+
+        if (busIndex < 0 || busIndex >= bussesByIndex.length) return 1.0;
+
+        final soloudBus = bussesByIndex[busIndex];
+        return soloudBus != null ? soloudBus.volume : 1.0;
+
+    }
+
+    /**
+     * Destroys a bus: the sounds playing on it are stopped. The master bus
+     * cannot be destroyed. A filter set with `createBusFilter()` must have
+     * been taken off the bus before, with `destroyBusFilter()`.
+     */
+    public function destroyBus(busIndex:Int):Void {
+
+        if (!enabled) return;
+        if (busIndex <= MASTER_BUS || busIndex >= bussesByIndex.length) return;
+
+        final soloudBus = bussesByIndex[busIndex];
+        if (soloudBus == null) return;
+
+        // Stop the sounds of this bus (from the end: stopping removes from `handles`)
+        var i = handles.length - 1;
+        while (i >= 0) {
+            if (i < handles.length) {
+                final sound = soundOf(handles[i]);
+                if (sound != null && sound.busIndex == busIndex) {
+                    stop(sound.handle);
+                }
+            }
+            i--;
+        }
+
+        bussesByIndex[busIndex] = null;
+        soloud.stop(soloudBus.soloudHandle);
+        soloudBus.bus.stop();
+        soloudBus.destroy();
 
     }
 
@@ -326,9 +423,8 @@ class SoloudAudio extends clay.base.BaseAudio {
 
     function destroySound(sound:SoloudSound) {
 
-        if (sound.source != null && instances.exists(sound.handle) && positionOf(sound.handle) + 0.1 >= sound.source.getDuration()) {
-            emitAudioEvent(END, sound.handle);
-        }
+        // No END event here: it is only emitted when a sound reaches its end
+        // by itself (see `tick()`), not when it is stopped
 
         if (instances.exists(sound.handle)) {
             instances.remove(sound.handle);
@@ -451,11 +547,13 @@ class SoloudAudio extends clay.base.BaseAudio {
 
             soloud.stop(sound.soloudHandle);
 
+            // On the bus the sound was playing on
+            var bus = resolveBus(sound.busIndex).bus;
             var data:SoloudAudioData = cast sound.source.data;
             if (data.isStream) {
-                sound.soloudHandle = soloud.play(data.wavStream, sound.volume * VOLUME_FACTOR, sound.pan, false);
+                sound.soloudHandle = bus.play(data.wavStream, sound.volume * VOLUME_FACTOR, sound.pan, false);
             } else {
-                sound.soloudHandle = soloud.play(data.wav, sound.volume * VOLUME_FACTOR, sound.pan, false);
+                sound.soloudHandle = bus.play(data.wav, sound.volume * VOLUME_FACTOR, sound.pan, false);
             }
             soloud.setLooping(sound.soloudHandle, sound.loop);
             soloud.seek(sound.soloudHandle, time);
@@ -574,6 +672,32 @@ class SoloudAudio extends clay.base.BaseAudio {
         if (sound == null) return false;
 
         return sound.loop;
+
+    }
+
+    /**
+     * Changes whether a sound that is playing or paused loops
+     */
+    public function setLoop(handle:AudioHandle, loop:Bool):Void {
+
+        var sound = soundOf(handle);
+        if (sound == null) return;
+        if (sound.loop == loop) return;
+
+        // The position before the change: a looping sound wraps it
+        var position = positionOf(handle);
+
+        sound.loop = loop;
+        soloud.setLooping(sound.soloudHandle, loop);
+
+        switch sound.state {
+            case PAUSED:
+                sound.timePause = position;
+            case PLAYING:
+                sound.timeResume = position;
+                sound.timeResumeAppTime = Runtime.timestamp();
+            default:
+        }
 
     }
 

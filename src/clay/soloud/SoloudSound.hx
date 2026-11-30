@@ -63,6 +63,7 @@ class SoloudSound {
         loop = false;
         pan = 0.0;
         pitch = 1.0;
+        volume = 0.5;
         timeResume = -1;
         timeResumeAppTime = -1;
         timePause = -1;
