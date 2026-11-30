@@ -120,14 +120,15 @@ class Texture extends Resource {
 
     }
 
-    public static function fromImage(image:Image, premultiplyAlpha:Bool = false):Texture {
+    public static function fromImage(image:Image, premultiplyAlpha:Bool = false, premultiplied:Bool = false):Texture {
 
         var texture = new Texture();
 
         texture.premultiplyAlpha = premultiplyAlpha;
 
-        // Preprocess pixels premultiplied alpha if needed (platform dependant)
-        if (premultiplyAlpha && Clay.app.graphics.needsPreprocessedPremultipliedAlpha()) {
+        // Preprocess pixels premultiplied alpha if needed (platform dependant),
+        // unless the pixels of the image were premultiplied already
+        if (premultiplyAlpha && !premultiplied && Clay.app.graphics.needsPreprocessedPremultipliedAlpha()) {
             image.premultiplyAlpha();
         }
 
