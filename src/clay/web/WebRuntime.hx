@@ -144,7 +144,7 @@ class WebRuntime extends clay.base.BaseRuntime {
      * setting is off. See `earlyTick()`.
      */
 
-    /** Time (`timestamp()`) of the last early tick, or -1 */
+    /** Time (`tickClock()`) of the last early tick, or -1 */
     var lastEarlyTick:Float = -1;
 
     /** Whether an early tick ran since the last animation frame */
@@ -159,6 +159,19 @@ class WebRuntime extends clay.base.BaseRuntime {
 
     /** Whether a composition is going on in an editable element (between `compositionstart` and `compositionend`) */
     var composing:Bool = false;
+
+    /**
+     * How far the frame times given by the browser run ahead of the clock of the page
+     * (`timestamp()`), in seconds, as of the last animation frame. 0 when they do not, which
+     * is what the specification says: the time of a frame is in the past when its callback
+     * runs. Measured in Electron 33 on macOS, in a window shown on a 60 Hz display: 22.6 to
+     * 23.5 ms ahead (the time the frame is expected to be shown at, it seems). Ticks are
+     * given the times of the frames, so a tick made from an input handler has to tell its
+     * time on that scale too (`tickClock()`): with the clock of the page, the time of the
+     * last tick looked like the future for as long as that lead, and every early tick asked
+     * within it was refused as coming "too soon".
+     */
+    var frameClockLead:Float = 0;
 
     /** Whether an input event was given to the app since the last early tick */
     var eventSinceEarlyTick:Bool = false;
@@ -346,6 +359,10 @@ class WebRuntime extends clay.base.BaseRuntime {
         // The time of the frame given by the browser (on the beat of the display), never
         // behind the time already ticked
         var newTimestamp = t > 0 ? t / 1000.0 - timestampStart : timestamp();
+        if (t > 0) {
+            var lead = newTimestamp - timestamp();
+            frameClockLead = lead > 0 ? lead : 0;
+        }
 
         // Throttled (`config.idleUpdateRate`, off by default): nothing to do in this frame
         if (throttleInterval > 0 && skipThrottledFrame(newTimestamp)) {
@@ -368,7 +385,7 @@ class WebRuntime extends clay.base.BaseRuntime {
             // the time that really passed since, instead of a delta of zero
             tickedAheadOfFrames = (newTimestamp <= app.timestamp);
             if (tickedAheadOfFrames)
-                newTimestamp = timestamp();
+                newTimestamp = tickClock();
             var sinceLastTick = newTimestamp - app.timestamp;
             if (sinceLastTick <= 0) {
                 // No time passed for the clock (browsers that round it): never a tick with
@@ -461,7 +478,7 @@ class WebRuntime extends clay.base.BaseRuntime {
         if (app.config.updateRate > 0 || frameIntervalCount == 0)
             return false;
 
-        var now = timestamp();
+        var now = tickClock();
         if (lastEarlyTick >= 0 && now - lastEarlyTick < refreshPeriod()) {
             earlyTickRefusedCount++;
             return false;
@@ -500,6 +517,16 @@ class WebRuntime extends clay.base.BaseRuntime {
         inFrame = false;
 
         return true;
+
+    }
+
+    /**
+     * The time now on the scale of the times ticks are given: the clock of the page, moved
+     * by how far the frame times of the browser run ahead of it (see `frameClockLead`).
+     */
+    inline function tickClock():Float {
+
+        return timestamp() + frameClockLead;
 
     }
 

@@ -1984,6 +1984,11 @@ class SDLRuntime extends clay.base.BaseRuntime {
         #else
         var window = this.window;
         #if clay_present_probe
+        if (PresentProbe.finishBeforeSwap) {
+            var finishStart = Timestamp.now();
+            untyped __cpp__('glFinish()');
+            PresentProbe.set(PresentProbe.FINISH, Timestamp.now() - finishStart);
+        }
         PresentProbe.set(PresentProbe.MAIN_SWAP_START, Timestamp.now());
         #end
         #if cpp cpp.vm.Gc.enterGCFreeZone(); #end
