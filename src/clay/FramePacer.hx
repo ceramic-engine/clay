@@ -20,6 +20,23 @@ package clay;
  * between two returns of waits that blocked (`MIN_PERIOD` to `MAX_PERIOD`), so it follows a
  * display that changes its refresh rate.
  *
+ * An estimate must not stay at a fraction of the real period. Waits can return faster than
+ * the display for a while (measured on macOS: about every 8.3 ms while the window is not
+ * shown yet, on a display in a 60 Hz mode as in a 120 Hz one), and once the estimate is
+ * half the period every true interval looks like a miss, which is not a sample. Three
+ * rules get out of it:
+ * - `RELEARN_RETURNS` returns in a row about two estimated periods apart, close to each
+ *   other, none of them explained by the work of the frame before (it was within the
+ *   deadline), with no return one estimated period apart in between: the estimate is
+ *   wrong, not the frames. It restarts from those intervals. This is also how a display
+ *   that halves its rate is followed.
+ * - When the display tells its period (`nominalPeriod`) and the estimate is well under it,
+ *   an interval of about the period of the display counts for that rule as long as the
+ *   work was within the deadline of the display: timing alone cannot tell half a period
+ *   with late frames from a full period with frames in time, the display can.
+ * - `interrupt()` forgets an estimate well under the period of the display, and a change
+ *   of `nominalPeriod` forgets the estimate: it is learned again from the next returns.
+ *
  * Deadline: a frame that starts at the drawable return must end before `period - floor`
  * (`deadline()`). The floor covers what is not measured: the GPU time after the submit, the
  * wake up jitter and the lead the compositor needs.
@@ -101,6 +118,18 @@ class FramePacer {
     /** How long pacing stays off after too many misses, seconds. */
     public static inline var OFF_TIME:Float = 10.0;
 
+    /** Returns in a row, off the estimate and close to each other, that restart it. */
+    public static inline var RELEARN_RETURNS:Int = 5;
+
+    /** How far (share) the intervals of such a run can be from the first of them. */
+    public static inline var RELEARN_TOLERANCE:Float = 0.25;
+
+    /** An estimate under this share of the period of the display is not trusted on its own. */
+    public static inline var SHORT_ESTIMATE:Float = 0.75;
+
+    /** A change of `nominalPeriod` by more than this share forgets the estimate. */
+    public static inline var NOMINAL_CHANGE:Float = 0.1;
+
     /** Pacing on or off. The vsync estimate keeps running when off. */
     public var enabled:Bool = true;
 
@@ -135,9 +164,18 @@ class FramePacer {
     /**
      * Period of the display when known (seconds), else 0. Intervals longer than 1.5 times
      * this are not taken as period samples: an app that runs at half the display rate
-     * because every frame is over budget must not be read as a slower display.
+     * because every frame is over budget must not be read as a slower display. It is also
+     * what tells a wrong estimate from late frames (see the class). When it changes (the
+     * window went to another display, the display changed mode), the estimate is forgotten.
      */
-    public var nominalPeriod:Float = 0;
+    public var nominalPeriod(default, set):Float = 0;
+
+    function set_nominalPeriod(value:Float):Float {
+        var before = nominalPeriod;
+        nominalPeriod = value;
+        if (before > 0 && value > 0 && Math.abs(value - before) > NOMINAL_CHANGE * before) forgetPeriod();
+        return value;
+    }
 
     /** Estimated vsync period, seconds. 0 while unknown. */
     public var period(default, null):Float = 0;
@@ -199,6 +237,12 @@ class FramePacer {
     /** The work of the last frame exceeded the deadline. */
     var lastOverDeadline:Bool = false;
 
+    /** Work of the last frame as it was given (not capped), -1 when no frame was done. */
+    var lastWork:Float = -1;
+
+    /** Intervals of the run of returns that contradicts the estimate (see `RELEARN_RETURNS`). */
+    var doubts:Array<Float> = [];
+
     public function new() {}
 
     function set_window(value:Int):Int {
@@ -248,10 +292,14 @@ class FramePacer {
         if (lastReturn > 0) {
             var interval = waitEnd - lastReturn;
             if (period > 0 && interval > 1.6 * period && interval < 2.6 * period) {
+                var unexplained = blocked && interval < MAX_PERIOD && contradictsEstimate(interval);
                 miss(waitEnd, lastPaced && !lastOverDeadline);
+                if (unexplained) doubt(interval);
             }
             else if (blocked && interval > MIN_PERIOD && interval < MAX_PERIOD
                 && (nominalPeriod <= 0 || interval < 1.5 * nominalPeriod)) {
+                // A return one estimated period after the last one: the estimate holds
+                if (period > 0 && interval > SHORT_ESTIMATE * period && interval < 1.5 * period) doubts.resize(0);
                 intervals.push(interval);
                 if (intervals.length > PERIOD_SAMPLES) removeFirst(intervals);
                 if (intervals.length >= PERIOD_MIN_SAMPLES) period = median();
@@ -261,6 +309,7 @@ class FramePacer {
         wasPaced = lastPaced;
         lastPaced = false;
         lastOverDeadline = false;
+        lastWork = -1;
         retry.update(waitEnd);
 
         if (!blocked || period <= 0) {
@@ -309,6 +358,7 @@ class FramePacer {
     public function frameDone(work:Float, now:Float):Void {
 
         if (work < 0) work = 0;
+        lastWork = work;
         retry.update(now);
         var over = false;
         var limit = deadline(nominalPeriod);
@@ -336,7 +386,9 @@ class FramePacer {
 
     /**
      * The chain of drawable waits is broken (idle period, a frame that did not wait first):
-     * the next returns must lock again before pacing. The period is kept.
+     * the next returns must lock again before pacing. The period is kept, unless it is well
+     * under the period of the display: nothing will come to correct it while no frame waits
+     * first, and the deadline it gives is what decides whether frames wait first again.
      */
     public function interrupt():Void {
 
@@ -345,6 +397,54 @@ class FramePacer {
         lastReturn = 0;
         anchor = 0;
         locked = 0;
+        if (period > 0 && nominalPeriod > 0 && period < SHORT_ESTIMATE * nominalPeriod) forgetPeriod();
+
+    }
+
+    /** The period is learned again from the next returns. */
+    function forgetPeriod():Void {
+
+        intervals.resize(0);
+        doubts.resize(0);
+        period = 0;
+        anchor = 0;
+        locked = 0;
+
+    }
+
+    /**
+     * Whether a return about two estimated periods after the last one says the estimate is
+     * wrong, and not that the frame in between was late.
+     */
+    function contradictsEstimate(interval:Float):Bool {
+
+        // No frame was done in between: nothing is known about the work
+        if (lastWork < 0) return false;
+        // The work was within the deadline: a frame in time, shown one vsync late
+        if (!lastOverDeadline) return true;
+        // The work only exceeded the deadline of an estimate the display does not agree
+        // with, and the interval is the period of the display
+        return nominalPeriod > 0 && period < SHORT_ESTIMATE * nominalPeriod
+            && interval > SHORT_ESTIMATE * nominalPeriod && interval < 1.5 * nominalPeriod
+            && lastWork <= nominalPeriod - floor;
+
+    }
+
+    /** One more return that contradicts the estimate: enough of them in a row restart it. */
+    function doubt(interval:Float):Void {
+
+        if (doubts.length > 0 && Math.abs(interval - doubts[0]) > RELEARN_TOLERANCE * doubts[0]) doubts.resize(0);
+        doubts.push(interval);
+        if (doubts.length < RELEARN_RETURNS) return;
+
+        // They were not misses
+        misses -= doubts.length;
+        if (misses < 0) misses = 0;
+        intervals.resize(0);
+        for (i in 0...doubts.length) intervals.push(doubts[i]);
+        doubts.resize(0);
+        missTimes.resize(0);
+        period = median();
 
     }
 
@@ -401,6 +501,7 @@ class FramePacer {
             offUntil = now + OFF_TIME;
             missTimes = [];
             intervals = [];
+            doubts.resize(0);
             period = 0;
         }
 

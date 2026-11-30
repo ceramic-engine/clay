@@ -65,25 +65,27 @@ class RenderConfig {
      * ignored elsewhere. Can be changed while running. default: true
      *
      * A frame that starts at the drawable return has `period - framePacingFloor` for its work
-     * (the deadline). When frames take longer, waiting first costs a whole period per frame,
-     * so the runtime stops waiting first while frames are slow, see the settings below.
+     * (the deadline). When frames come close to it, waiting first makes them miss their
+     * vsync, so the runtime stops waiting first while they do, see the settings below and
+     * `clay.DrawableWaitGate`.
      */
     var waitDrawableFirst:Bool = true;
 
     /**
-     * Frames in a row whose work exceeds the deadline (`period - framePacingFloor`) that stop
-     * the wait for the drawable first. One isolated long frame changes nothing.
+     * Frames whose work is near the deadline (over 90 % of `period - framePacingFloor`),
+     * among the last 120 frames, that stop the wait for the drawable first. They need not
+     * be in a row. One or two long frames now and then change nothing.
      * Unit: frames. default: 3
      */
     var waitDrawableFirstSlowFrames:Int = 3;
 
     /**
-     * Frames in a row whose work is within the deadline (`period - framePacingFloor`) that
-     * resume the wait for the drawable first. Doubled each time waiting first is stopped
-     * again less than a second after it resumed (up to `waitDrawableFirstBackoffCap`), halved
-     * after each 5 seconds without a stop. Unit: frames. default: 8
+     * Calm frames in a row (work within 80 % of `period - framePacingFloor`) that resume
+     * the wait for the drawable first. Doubled each time waiting first is stopped again
+     * less than a second after it resumed (up to `waitDrawableFirstBackoffCap`), halved
+     * after each 5 seconds of waiting first without a stop. Unit: frames. default: 60
      */
-    var waitDrawableFirstFastFrames:Int = 8;
+    var waitDrawableFirstFastFrames:Int = 60;
 
     /**
      * Longest run of fast frames needed to resume the wait for the drawable first, once

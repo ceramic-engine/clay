@@ -2229,6 +2229,14 @@ class SDLRuntime extends clay.base.BaseRuntime {
             return;
         }
 
+        if (windowHidden) {
+            // Not shown yet, or hidden since: the waits of a window that is not on screen
+            // do not follow the display (measured: they return about every 8.3 ms, with
+            // the display in a 60 Hz mode as in a 120 Hz one), so they are no vsync signal
+            framePacer.interrupt();
+            return;
+        }
+
         var until = framePacer.acquired(start, end);
         #if clay_present_probe
         PresentProbe.set(PresentProbe.PACE_UNTIL, until);
@@ -2285,6 +2293,7 @@ class SDLRuntime extends clay.base.BaseRuntime {
         PresentProbe.flag(PresentProbe.GATE_DISABLED, gate.disabled);
         PresentProbe.set(PresentProbe.GATE_DROPS, gate.drops);
         PresentProbe.flag(PresentProbe.FOCUSED, windowFocused);
+        PresentProbe.flag(PresentProbe.WINDOW_HIDDEN, windowHidden);
         var occluded = app.windowOccluded ? 1 : 0;
         #if ((mac || windows || linux) && !(ios || tvos || android))
         for (i in 0...extraWindows.length) {
@@ -2847,6 +2856,18 @@ class SDLRuntime extends clay.base.BaseRuntime {
      * main window when it is shown, else the first other window that is shown and was
      * drawn. A window that is hidden or minimized is not presented at all (presenting a
      * minimized window slows every window down).
+     *
+     * macOS with ANGLE Metal: a swap never blocks there (the wait is in the first draw call
+     * that needs the next drawable of a window), and interval 0 turns the display sync of
+     * the layer off. A layer presented without it is shown out of step with the display,
+     * and the drawable of the pacing window then comes back early or late (measured with
+     * four windows at 60 Hz: a standard deviation of 1.0 to 1.3 ms around the vsync, some
+     * returns 7 ms off, against 0.06 ms with every layer in sync). So the windows on the
+     * display of the pacing window keep the interval of the app: their drawables come back
+     * at the vsync the loop already waits for, and nothing adds up (measured: no draw call
+     * waits). A window on another display is presented without waiting, as before: its
+     * vsyncs are not those of the pacing window. So is a window the system tells is
+     * covered: nothing says when the drawables of a layer that is not shown come back.
      */
     function presentExtraWindows():Bool {
 
@@ -2858,19 +2879,31 @@ class SDLRuntime extends clay.base.BaseRuntime {
 
         var pacing:SDLExtraWindow = null;
         var presentedOne = false;
+        #if (mac && gles_angle)
+        var pacingDisplay:SDLDisplayID = (interval != 0 && mainShown) ? SDL.getDisplayForWindow(window) : 0;
+        #end
         for (i in 0...extraWindows.length) {
             final extra = extraWindows[i];
             if (!extra.drawn) continue;
             extra.drawn = false;
             if ((SDL.windowState(extra.window) & (SDL.WINDOW_STATE_HIDDEN | SDL.WINDOW_STATE_MINIMIZED)) != 0) continue;
-            if (!mainShown && pacing == null) pacing = extra;
+            if (!mainShown && pacing == null) {
+                pacing = extra;
+                #if (mac && gles_angle)
+                if (interval != 0) pacingDisplay = SDL.getDisplayForWindow(extra.window);
+                #end
+            }
+            var extraInterval:Int = extra == pacing ? interval : 0;
+            #if (mac && gles_angle)
+            if (interval != 0 && extra != pacing && !extra.occluded && SDL.getDisplayForWindow(extra.window) == pacingDisplay) extraInterval = interval;
+            #end
 
             #if clay_present_probe
             final probeStart = Timestamp.now();
             #end
             SDL.GL_MakeCurrent(extra.window, gl);
             // After the context is made current: the interval is the one of what is current
-            SDL.GL_SetSwapInterval(extra == pacing ? interval : 0);
+            SDL.GL_SetSwapInterval(extraInterval);
             #if clay_present_probe
             final probeSetup = Timestamp.now();
             #end

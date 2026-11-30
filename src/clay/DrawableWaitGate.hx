@@ -6,24 +6,31 @@ package clay;
  * call of the frame, after the update).
  *
  * Waiting first shows input one vsync earlier, but it costs a whole period when the work of
- * a frame does not fit in what is left of the period: with every frame over budget the loop
- * falls to half the display rate (measured: 29.9 instead of 49.7 frames per second with 20 ms
- * frames at 60 Hz). So the loop stops waiting first while frames are slow, and resumes as soon
- * as they are fast again.
+ * a frame does not fit in what is left of the period: the frame is shown one vsync late, and
+ * with every frame over budget the loop falls to half the display rate (measured: 29.9
+ * instead of 49.7 frames per second with 20 ms frames at 60 Hz). So the loop stops waiting
+ * first while frames come close to that limit, and resumes once they are calm again.
  *
  * This class is pure logic: no platform call, no clock. Times are given by the caller, in
  * seconds.
  *
- * One threshold, the deadline of `FramePacer`: a frame that starts at the drawable return
- * must end before `period - floor`. A frame is slow when its work exceeds it.
- * - Drop: `slowFrames` slow frames in a row. One isolated long frame (a GC pause) changes
- *   nothing.
- * - Resume: `fastFrames` frames in a row within the deadline. A slow frame restarts the count.
+ * One reference, the deadline of `FramePacer`: a frame that starts at the drawable return
+ * must end before `period - floor`. The decision looks at the recent frames as a whole, not
+ * at the last ones only: what matters is how often a frame comes close to the deadline.
+ * Measured at 60 Hz with a deadline of 12.67 ms, a frame that waited first missed its vsync
+ * 2 times out of 100 with 10 to 11 ms of work, 12 with 11 to 12 ms, 39 with 12 to 13 ms and
+ * 83 with 13 to 14 ms. Without waiting first none of them misses (the update runs while the
+ * drawable is not there yet), so an app whose frames take 8 to 14 ms is better off there.
+ * - A frame is near the deadline when its work exceeds `nearShare` of it, calm when it is
+ *   within `calmShare` of it.
+ * - Drop: `slowFrames` frames near the deadline among the last `window` frames, in a row or
+ *   not. One or two long frames now and then (a GC pause) change nothing.
+ * - Resume: `fastFrames` calm frames in a row. A frame that is not calm restarts the count.
  * - Backoff against flapping (`RetryBackoff`): when a drop comes less than a second after a
  *   resume, the run needed to resume doubles, up to `backoffCap` seconds of frames. It halves
- *   again after each 5 seconds without a drop. A loading screen followed by fast frames
- *   resumes after `fastFrames` frames, an app at the limit of its budget settles in the
- *   fallback.
+ *   again after each 5 seconds of waiting first without a drop: the time spent without
+ *   waiting first is not a calm time. A loading screen followed by fast frames resumes
+ *   after `fastFrames` frames, an app at the limit of its budget settles in the fallback.
  *
  * It also checks the assumption the whole scheme rests on, that the wait at the start of the
  * frame is the one that blocks: when it returned at once on nearly every frame that should
@@ -38,16 +45,25 @@ class DrawableWaitGate {
     /** Blocked waits below which, out of `CHECK_FRAMES`, the wait is declared not blocking. */
     public static inline var CHECK_MIN_BLOCKED:Int = 12;
 
-    /** Slow frames in a row that stop waiting first. */
+    /** Frames near the deadline, among the last `window` frames, that stop waiting first. */
     public var slowFrames:Int = 3;
 
-    /** Frames within the deadline in a row that resume waiting first (before backoff). */
-    public var fastFrames:Int = 8;
+    /** Calm frames in a row that resume waiting first (before backoff). */
+    public var fastFrames:Int = 60;
+
+    /** Frames looked at by the drop rule (frames, not time). */
+    public var window(default, set):Int = 120;
+
+    /** A frame is near the deadline when its work exceeds this share of it. */
+    public var nearShare:Float = 0.9;
+
+    /** A frame is calm when its work is within this share of the deadline. */
+    public var calmShare:Float = 0.8;
 
     /** Longest run needed to resume once doubled by the backoff, in seconds of frames. */
     public var backoffCap:Float = 2.0;
 
-    /** False while waiting first is dropped because frames are slow. */
+    /** False while waiting first is dropped because frames come close to the deadline. */
     public var waitFirst(default, null):Bool = true;
 
     /** True once the wait at the start of the frame was found not to block: off for the session. */
@@ -67,7 +83,13 @@ class DrawableWaitGate {
     /** Resumes so far. */
     public var resumes(default, null):Int = 0;
 
-    var slowRun:Int = 0;
+    /** For each of the last `window` frames since waiting first resumed: it was near the deadline. */
+    var nears:Array<Bool> = [];
+
+    var nearIndex:Int = 0;
+
+    /** Entries of `nears` that are true. */
+    var nearCount:Int = 0;
 
     var fastRun:Int = 0;
 
@@ -79,13 +101,28 @@ class DrawableWaitGate {
 
     public function new() {}
 
+    function set_window(value:Int):Int {
+        if (value < 1) value = 1;
+        if (value != window) {
+            window = value;
+            forgetNears();
+        }
+        return value;
+    }
+
+    function forgetNears():Void {
+        nears.resize(0);
+        nearIndex = 0;
+        nearCount = 0;
+    }
+
     /** Whether the next frame should wait for its drawable first. */
     public var active(get, never):Bool;
     inline function get_active():Bool {
         return waitFirst && !disabled;
     }
 
-    /** Frames within the deadline in a row needed to resume, backoff included. */
+    /** Calm frames in a row needed to resume, backoff included. */
     public function requiredRun(period:Float):Int {
 
         var run = fastFrames;
@@ -116,29 +153,36 @@ class DrawableWaitGate {
      */
     public function frameDone(work:Float, deadline:Float, period:Float, now:Float):Void {
 
-        retry.update(now);
-
-        var slow = work > deadline;
-        lastSlow = slow;
+        // (the waits after a frame over the deadline are left out of the blocking check)
+        lastSlow = work > deadline;
 
         if (waitFirst) {
-            if (slow) {
-                slowRun++;
-                if (slowRun >= slowFrames) {
+            retry.update(now);
+            var near = work > nearShare * deadline;
+            if (nears.length < window) {
+                nears.push(near);
+            }
+            else {
+                if (nears[nearIndex]) nearCount--;
+                nears[nearIndex] = near;
+                nearIndex = (nearIndex + 1) % window;
+            }
+            if (near) {
+                nearCount++;
+                if (nearCount >= slowFrames) {
                     waitFirst = false;
                     drops++;
-                    slowRun = 0;
                     fastRun = 0;
+                    forgetNears();
                     // A doubling counts only while it still changes the run needed
                     retry.failed(now, requiredRun(period) < capRun(period));
                 }
             }
-            else {
-                slowRun = 0;
-            }
         }
         else {
-            if (slow) {
+            // Not a calm time: the backoff does not go down while frames do not wait first
+            retry.hold(now);
+            if (work > calmShare * deadline) {
                 fastRun = 0;
             }
             else {
@@ -147,7 +191,6 @@ class DrawableWaitGate {
                     waitFirst = true;
                     resumes++;
                     fastRun = 0;
-                    slowRun = 0;
                     retry.retried(now);
                 }
             }

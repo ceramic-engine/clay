@@ -138,7 +138,10 @@ class PresentProbe {
     /** Time the update was over (the draw calls follow). */
     public static inline final TICK_END:Int = NOMINAL + 2;
 
-    public static inline final STRIDE:Int = NOMINAL + 3;
+    /** 1 while the main window is not shown yet (created hidden) or was hidden since. */
+    public static inline final WINDOW_HIDDEN:Int = NOMINAL + 3;
+
+    public static inline final STRIDE:Int = NOMINAL + 4;
 
     /** Frames committed so far. */
     public static var frames(default, null):Int = 0;
@@ -217,6 +220,7 @@ class PresentProbe {
         names.push('nominal');
         names.push('eventsEnd');
         names.push('tickEnd');
+        names.push('hidden');
         return names.join(',');
     }
 

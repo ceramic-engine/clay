@@ -27,6 +27,12 @@ class FramePacerTest {
         testLockAndPeriod();
         testLateReturnsIgnored();
         testPeriodFollowsDisplay();
+        testWrongPeriodAtLaunch();
+        testWrongPeriodWithHeavierFrames();
+        testOverBudgetIsNotASlowerDisplay();
+        testDisplaySlowsDown();
+        testNominalPeriodChange();
+        testInterruptForgetsShortEstimate();
         testNoPacingWhenWaitDidNotBlock();
         testNoPacingAfterIdle();
         testPacingEngagesWhenMarginFits();
@@ -41,6 +47,11 @@ class FramePacerTest {
         testGateIsolatedSlowFrame();
         testGateSlowFrameRestartsFastRun();
         testGateBackoff();
+        testGateWindow();
+        testGateBackoffHeldWhileDropped();
+        testWorkNearTheDeadline();
+        testCodeWorkKeepsWaitingFirst();
+        testNoFlappingAtTheLimit();
         testGateBlockingCheck();
         testOverBudgetFallbackFrameRate();
         testRecordedLight();
@@ -139,6 +150,196 @@ class FramePacerTest {
         check(near(pacer.period, P120, 0.00001), 'then 120 Hz: ' + ms(pacer.period));
         var t = start + 100 * P120;
         check(pacer.acquired(t - 0.005, t) > 0, 'paced at 120 Hz');
+
+    }
+
+    /** Feeds the returns recorded at the launch of an app whose window is still hidden. Returns the time after. */
+    static function feedLaunch(pacer:FramePacer):Float {
+        var starts = FramePacerRecorded.LAUNCH_STARTS;
+        var returns = FramePacerRecorded.LAUNCH_RETURNS;
+        var works = FramePacerRecorded.LAUNCH_WORKS;
+        for (i in 0...returns.length) {
+            pacer.acquired(starts[i], returns[i]);
+            pacer.frameDone(works[i], returns[i] + works[i]);
+        }
+        return returns[returns.length - 1];
+    }
+
+    static function testWrongPeriodAtLaunch() {
+
+        // Recorded: while the window is hidden the waits return about every 8.3 ms on a
+        // display in a 60 Hz mode, and the estimate comes out at half the period
+        var pacer = new FramePacer();
+        pacer.nominalPeriod = P60;
+        var last = feedLaunch(pacer);
+        check(pacer.period > 0.007 && pacer.period < 0.0095, 'launch: half the period is learned from the hidden window: ' + ms(pacer.period));
+
+        // Then the window is shown: one return per refresh, 3.4 ms of work per frame (within
+        // the deadline of the wrong estimate). Every interval looks like a miss
+        var corrected = -1;
+        for (i in 1...40) {
+            var t = last + 0.060 + i * P60;
+            pacer.acquired(t - 0.012, t);
+            pacer.frameDone(0.0034, t + 0.0034);
+            if (corrected < 0 && near(pacer.period, P60, 0.0005)) corrected = i;
+        }
+        // The first return gives no interval the estimate can be held against
+        check(corrected == FramePacer.RELEARN_RETURNS + 1, 'launch: the period is corrected after ' + FramePacer.RELEARN_RETURNS + ' intervals: ' + corrected);
+        check(near(pacer.period, P60, 0.00001), 'launch: period of the display: ' + ms(pacer.period));
+        check(pacer.misses == 0, 'launch: the intervals of the display were not misses: ' + pacer.misses);
+        check(pacer.pacedFrames > 20, 'launch: paced once corrected: ' + pacer.pacedFrames);
+
+        // The same without knowing the period of the display: light frames are enough
+        var blind = new FramePacer();
+        last = feedLaunch(blind);
+        feed(blind, last + 0.060, P60, 40, 0.0034);
+        check(near(blind.period, P60, 0.00001), 'launch, display period unknown: corrected by frames within the deadline: ' + ms(blind.period));
+
+    }
+
+    static function testWrongPeriodWithHeavierFrames() {
+
+        // Same launch, then frames of 9 ms: over the deadline of the wrong estimate (about
+        // 4 ms), within the deadline of the display (12.67 ms)
+        var pacer = new FramePacer();
+        pacer.nominalPeriod = P60;
+        var last = feedLaunch(pacer);
+        feed(pacer, last + 0.060, P60, 12, 0.009);
+        check(near(pacer.period, P60, 0.00001), 'launch, 9 ms frames: the display tells late frames from a wrong estimate: ' + ms(pacer.period));
+        check(pacer.deadline(P60) > 0.012, 'launch, 9 ms frames: deadline ' + ms(pacer.deadline(P60)));
+
+        // Not when the frames are over the deadline of the display as well
+        var heavy = new FramePacer();
+        heavy.nominalPeriod = P60;
+        last = feedLaunch(heavy);
+        var wrong = heavy.period;
+        feed(heavy, last + 0.060, P60, 12, 0.014);
+        check(heavy.period == wrong, 'launch, 14 ms frames: the estimate is not judged on late frames');
+        // The loop stops waiting first with such frames, which forgets that estimate
+        heavy.interrupt();
+        check(heavy.period == 0 && near(heavy.deadline(P60), P60 - 0.004, 0.00001), 'launch, 14 ms frames: forgotten when the chain of waits breaks');
+
+    }
+
+    static function testOverBudgetIsNotASlowerDisplay() {
+
+        // 20 ms frames at 60 Hz: every return is two periods after the last one
+        for (nominal in [P60, 0.0]) {
+            var pacer = new FramePacer();
+            pacer.nominalPeriod = nominal;
+            feed(pacer, 1.0, P60, 60, 0.001);
+            var start = 1.0 + 60 * P60;
+            for (i in 0...60) {
+                var t = start + i * 2 * P60;
+                pacer.acquired(t - 0.012, t);
+                pacer.frameDone(0.020, t + 0.020);
+            }
+            check(near(pacer.period, P60, 0.00001), 'over budget: half the rate is not read as a slower display: ' + ms(pacer.period));
+            check(pacer.misses >= 58, 'over budget: every frame is a miss: ' + pacer.misses);
+            check(pacer.pacedMisses == 0, 'over budget: none is a paced miss');
+        }
+
+        // A few misses in a row with light frames (a busy compositor) change nothing either
+        var pacer = new FramePacer();
+        pacer.nominalPeriod = P60;
+        feed(pacer, 1.0, P60, 60, 0.001);
+        var t = 1.0 + 59 * P60;
+        for (round in 0...10) {
+            for (i in 0...FramePacer.RELEARN_RETURNS - 1) {
+                t += 2 * P60;
+                pacer.acquired(t - 0.012, t);
+                pacer.frameDone(0.001, t + 0.001);
+            }
+            // (far enough apart for the first miss of each run, a paced one, not to switch pacing off)
+            for (i in 0...130) {
+                t += P60;
+                pacer.acquired(t - 0.012, t);
+                pacer.frameDone(0.001, t + 0.001);
+            }
+        }
+        check(near(pacer.period, P60, 0.00001), 'misses in short runs do not move the period: ' + ms(pacer.period));
+        check(pacer.misses == 10 * (FramePacer.RELEARN_RETURNS - 1), 'and stay misses: ' + pacer.misses);
+
+    }
+
+    static function testDisplaySlowsDown() {
+
+        // An adaptive display goes from 120 Hz to 60 Hz and keeps telling 120 Hz, or tells nothing
+        for (nominal in [P120, 0.0]) {
+            var label = nominal > 0 ? 'display slows down, told 120 Hz' : 'display slows down, period not told';
+            var pacer = new FramePacer();
+            pacer.nominalPeriod = nominal;
+            feed(pacer, 1.0, P120, 100, 0.001);
+            check(near(pacer.period, P120, 0.00001), label + ': 120 Hz first');
+            var start = 1.0 + 100 * P120;
+            feed(pacer, start, P60, FramePacer.RELEARN_RETURNS, 0.001);
+            check(near(pacer.period, P120, 0.00001), label + ': not before ' + FramePacer.RELEARN_RETURNS + ' intervals');
+            feed(pacer, start + FramePacer.RELEARN_RETURNS * P60, P60, 1, 0.001);
+            check(near(pacer.period, P60, 0.00001), label + ': 60 Hz after them: ' + ms(pacer.period));
+            var paced = pacer.pacedFrames;
+            feed(pacer, start + (FramePacer.RELEARN_RETURNS + 1) * P60, P60, 60, 0.001);
+            check(near(pacer.period, P60, 0.00001) && pacer.pacedFrames - paced > 50, label + ': paced at 60 Hz: ' + (pacer.pacedFrames - paced));
+            // And back
+            start += (FramePacer.RELEARN_RETURNS + 61) * P60;
+            feed(pacer, start, P120, 40, 0.001);
+            check(near(pacer.period, P120, 0.00001), label + ': 120 Hz again: ' + ms(pacer.period));
+            check(pacer.acquired(start + 40 * P120 - 0.005, start + 40 * P120) > 0, label + ': paced at 120 Hz again');
+        }
+
+    }
+
+    static function testNominalPeriodChange() {
+
+        // The window goes from a 60 Hz display to a 120 Hz one, then back
+        var pacer = new FramePacer();
+        pacer.nominalPeriod = P60;
+        feed(pacer, 1.0, P60, 100, 0.001);
+        check(near(pacer.period, P60, 0.00001), 'display change: 60 Hz first');
+        pacer.nominalPeriod = P60;
+        pacer.nominalPeriod = P60 * 1.001;
+        check(pacer.period > 0, 'display change: the same period told again keeps the estimate');
+
+        pacer.nominalPeriod = P120;
+        check(pacer.period == 0 && pacer.locked == 0, 'display change: the estimate is forgotten');
+        var start = 1.0 + 100 * P60;
+        feed(pacer, start, P120, FramePacer.PERIOD_MIN_SAMPLES + 1, 0.001);
+        check(near(pacer.period, P120, 0.00001), 'display change: 120 Hz after ' + FramePacer.PERIOD_MIN_SAMPLES + ' intervals: ' + ms(pacer.period));
+        var paced = pacer.pacedFrames;
+        feed(pacer, start + (FramePacer.PERIOD_MIN_SAMPLES + 1) * P120, P120, 30, 0.001);
+        check(pacer.pacedFrames - paced >= 30 - FramePacer.LOCK_RETURNS, 'display change: paced at 120 Hz: ' + (pacer.pacedFrames - paced));
+
+        pacer.nominalPeriod = P60;
+        check(pacer.period == 0, 'display change back: forgotten again');
+        start += (FramePacer.PERIOD_MIN_SAMPLES + 31) * P120;
+        paced = pacer.pacedFrames;
+        feed(pacer, start, P60, 40, 0.001);
+        check(near(pacer.period, P60, 0.00001) && pacer.pacedFrames - paced > 20, 'display change back: 60 Hz, paced: ' + ms(pacer.period));
+        check(pacer.misses == 0, 'display change: no miss counted: ' + pacer.misses);
+
+    }
+
+    static function testInterruptForgetsShortEstimate() {
+
+        var pacer = new FramePacer();
+        pacer.nominalPeriod = P60;
+        feedLaunch(pacer);
+        check(pacer.period > 0 && pacer.deadline(P60) < 0.006, 'short estimate: deadline ' + ms(pacer.deadline(P60)));
+        pacer.interrupt();
+        check(pacer.period == 0, 'short estimate: forgotten when the chain of waits breaks');
+        check(near(pacer.deadline(P60), P60 - 0.004, 0.00001), 'short estimate: the deadline is the one of the display again');
+
+        // An estimate the display agrees with, or a longer one, survives
+        var fine = new FramePacer();
+        fine.nominalPeriod = P60;
+        feed(fine, 1.0, P60, 60, 0.001);
+        fine.interrupt();
+        check(near(fine.period, P60, 0.00001), 'estimate of the display kept through an interruption');
+        var slower = new FramePacer();
+        slower.nominalPeriod = P120;
+        feed(slower, 1.0, P120, 60, 0.001);
+        feed(slower, 1.0 + 60 * P120, P60, 20, 0.001);
+        slower.interrupt();
+        check(near(slower.period, P60, 0.00001), 'estimate longer than the period told kept through an interruption');
 
     }
 
@@ -354,6 +555,9 @@ class FramePacerTest {
     static function testPeriodicLongFrame() {
 
         var sim = new Sim(P60);
+        // (one long frame in the window of the gate: with its default of 120 frames these
+        // are four, and wait first is dropped, see `testGateWindow`)
+        sim.gate.window = 30;
         sim.run(300, (_) -> 0.002);
         var paced = 0;
         var waitFirstFrames = 0;
@@ -414,8 +618,8 @@ class FramePacerTest {
             if (sim.lastWaitedFirst && waitFirstBack < 0) waitFirstBack = i + 1;
             if (sim.lastPaced && pacingBack < 0) pacingBack = i + 1;
         }
-        // 8 fast frames resume it, the frame after is the first to wait first
-        check(waitFirstBack == 9, 'loading: wait first back after ' + waitFirstBack + ' frames');
+        // 60 calm frames resume it, the frame after is the first to wait first
+        check(waitFirstBack == sim.gate.fastFrames + 1 && waitFirstBack == 61, 'loading: wait first back after ' + waitFirstBack + ' frames');
         check(sim.gate.backoff == 0, 'loading: no backoff');
         // Pacing: the long frames are out of its window by then, it needs its lock
         check(pacingBack > waitFirstBack && pacingBack <= waitFirstBack + 8 + FramePacer.LOCK_RETURNS, 'loading: pacing back after ' + pacingBack + ' frames');
@@ -436,7 +640,7 @@ class FramePacerTest {
         return now;
     }
 
-    static function gateCase(period:Float, slow:Float, fine:Float, label:String) {
+    static function gateCase(period:Float, slow:Float, close:Float, between:Float, calm:Float, label:String) {
 
         var floor = 0.004;
         var gate = new DrawableWaitGate();
@@ -444,24 +648,40 @@ class FramePacerTest {
         check(gate.waitFirst, label + ': two slow frames do not drop');
         now = gateFeed(gate, now, period, floor, 1, slow);
         check(!gate.waitFirst, label + ': three ' + ms(slow) + ' frames in a row drop');
-        now = gateFeed(gate, now, period, floor, 7, fine);
-        check(!gate.waitFirst, label + ': seven fast frames do not resume');
-        now = gateFeed(gate, now, period, floor, 1, fine);
-        check(gate.waitFirst, label + ': eight frames of ' + ms(fine) + ' resume');
+        now = gateFeed(gate, now, period, floor, gate.fastFrames - 1, calm);
+        check(!gate.waitFirst, label + ': 59 calm frames do not resume');
+        now = gateFeed(gate, now, period, floor, 1, calm);
+        check(gate.waitFirst && gate.fastFrames == 60, label + ': 60 frames of ' + ms(calm) + ' resume');
 
         var steady = new DrawableWaitGate();
-        gateFeed(steady, 1.0, period, floor, 2000, fine);
-        check(steady.waitFirst && steady.drops == 0, label + ': ' + ms(fine) + ' frames never drop');
+        gateFeed(steady, 1.0, period, floor, 2000, calm);
+        check(steady.waitFirst && steady.drops == 0, label + ': ' + ms(calm) + ' frames never drop');
+
+        // Within the deadline, but close to it: they drop as well
+        var near = new DrawableWaitGate();
+        now = gateFeed(near, 1.0, period, floor, 2, close);
+        check(near.waitFirst, label + ': two frames close to the deadline do not drop');
+        now = gateFeed(near, now, period, floor, 1, close);
+        check(!near.waitFirst, label + ': three frames of ' + ms(close) + ' drop');
+
+        // Neither close to the deadline nor calm: the state stays what it is
+        var kept = new DrawableWaitGate();
+        now = gateFeed(kept, 1.0, period, floor, 2000, between);
+        check(kept.waitFirst && kept.drops == 0, label + ': ' + ms(between) + ' frames do not drop');
+        now = gateFeed(kept, now, period, floor, 3, slow);
+        now = gateFeed(kept, now, period, floor, 2000, between);
+        check(!kept.waitFirst && kept.resumes == 0, label + ': and do not resume');
 
     }
 
     static function testGateDropAndResume() {
 
-        // Deadline = period - floor: 12.67 ms at 60 Hz, 4.33 ms at 120 Hz
-        gateCase(P60, 0.013, 0.012, '60 Hz');
-        gateCase(P60, 0.0127, 0.0126, '60 Hz, at the deadline');
-        gateCase(P120, 0.005, 0.004, '120 Hz');
-        gateCase(P120, 0.0044, 0.0043, '120 Hz, at the deadline');
+        // Deadline = period - floor: 12.67 ms at 60 Hz, 4.33 ms at 120 Hz. Close to it
+        // over 90 % of it (11.4 ms, 3.9 ms), calm within 80 % of it (10.13 ms, 3.47 ms)
+        gateCase(P60, 0.013, 0.012, 0.011, 0.010, '60 Hz');
+        gateCase(P60, 0.0127, 0.0115, 0.0113, 0.0101, '60 Hz, at the limits');
+        gateCase(P120, 0.005, 0.0042, 0.0037, 0.003, '120 Hz');
+        gateCase(P120, 0.0044, 0.00395, 0.00385, 0.00345, '120 Hz, at the limits');
 
         var gate = new DrawableWaitGate();
         gate.slowFrames = 5;
@@ -473,23 +693,47 @@ class FramePacerTest {
         now = gateFeed(gate, now, P60, 0.004, 2, 0.001);
         check(gate.waitFirst, 'fastFrames setting: 2');
 
+        // nearShare and calmShare at 1: the deadline itself, as one threshold
+        var plain = new DrawableWaitGate();
+        plain.nearShare = 1.0;
+        plain.calmShare = 1.0;
+        plain.fastFrames = 8;
+        now = gateFeed(plain, 1.0, P60, 0.004, 2000, 0.0126);
+        check(plain.waitFirst, 'shares at 1: 12.6 ms frames do not drop');
+        now = gateFeed(plain, now, P60, 0.004, 3, 0.0127);
+        check(!plain.waitFirst, 'shares at 1: three 12.7 ms frames drop');
+        now = gateFeed(plain, now, P60, 0.004, 8, 0.0126);
+        check(plain.waitFirst, 'shares at 1: eight 12.6 ms frames resume');
+
     }
 
     static function testGateIsolatedSlowFrame() {
 
+        // Two slow frames in a row now and then, never three in the window of 120 frames
         var gate = new DrawableWaitGate();
         var now = 1.0;
         for (i in 0...50) {
-            now = gateFeed(gate, now, P60, 0.004, 20, 0.002);
+            now = gateFeed(gate, now, P60, 0.004, 120, 0.002);
             now = gateFeed(gate, now, P60, 0.004, 2, 0.050);
         }
-        check(gate.waitFirst && gate.drops == 0, 'one or two slow frames in a row never drop');
+        check(gate.waitFirst && gate.drops == 0, 'one or two slow frames now and then never drop');
+
+        // With a window of 20 frames, the same every 20 frames
+        var narrow = new DrawableWaitGate();
+        narrow.window = 20;
+        now = 1.0;
+        for (i in 0...50) {
+            now = gateFeed(narrow, now, P60, 0.004, 20, 0.002);
+            now = gateFeed(narrow, now, P60, 0.004, 2, 0.050);
+        }
+        check(narrow.waitFirst && narrow.drops == 0, 'window setting: two slow frames every 22 frames never drop with a window of 20');
 
     }
 
     static function testGateSlowFrameRestartsFastRun() {
 
         var gate = new DrawableWaitGate();
+        gate.fastFrames = 8;
         var now = gateFeed(gate, 1.0, P60, 0.004, 3, 0.020);
         check(!gate.waitFirst, 'dropped');
         now = gateFeed(gate, now, P60, 0.004, 7, 0.002);
@@ -499,11 +743,23 @@ class FramePacerTest {
         now = gateFeed(gate, now, P60, 0.004, 1, 0.002);
         check(gate.waitFirst, 'resumed after 8 in a row');
 
+        // So does a frame within the deadline that is not calm (over 80 % of 12.67 ms)
+        var other = new DrawableWaitGate();
+        other.fastFrames = 8;
+        now = gateFeed(other, 1.0, P60, 0.004, 3, 0.020);
+        now = gateFeed(other, now, P60, 0.004, 7, 0.002);
+        now = gateFeed(other, now, P60, 0.004, 1, 0.0105);
+        now = gateFeed(other, now, P60, 0.004, 7, 0.002);
+        check(!other.waitFirst, 'a frame that is not calm during the fast run restarts the count');
+        now = gateFeed(other, now, P60, 0.004, 1, 0.002);
+        check(other.waitFirst, 'resumed after 8 calm frames in a row');
+
     }
 
     static function testGateBackoff() {
 
         var gate = new DrawableWaitGate();
+        gate.fastFrames = 8;
         var now = 1.0;
         var runs:Array<Int> = [];
         // An app at the limit of its budget: slow as soon as it waits first again
@@ -519,8 +775,8 @@ class FramePacerTest {
         }
         check(runs.join(',') == '8,16,32,64,120,120,120,120', 'the run needed doubles up to 2 s of frames: ' + runs.join(','));
 
-        // Calm: it halves every 5 s without a drop (2 s went by in the last resume)
-        now = gateFeed(gate, now, P60, 0.004, 170, 0.002);
+        // Calm: it halves after each 5 s of waiting first without a drop
+        now = gateFeed(gate, now, P60, 0.004, 290, 0.002);
         check(gate.requiredRun(P60) == 120, 'still at the cap before 5 s: ' + gate.requiredRun(P60));
         now = gateFeed(gate, now, P60, 0.004, 20, 0.002);
         check(gate.requiredRun(P60) == 64, 'halved after 5 s: ' + gate.requiredRun(P60));
@@ -529,6 +785,7 @@ class FramePacerTest {
 
         // The cap is in seconds: twice as many frames at 120 Hz
         var fast = new DrawableWaitGate();
+        fast.fastFrames = 8;
         now = 1.0;
         for (cycle in 0...8) {
             now = gateFeed(fast, now, P120, 0.004, 3, 0.010);
@@ -539,12 +796,13 @@ class FramePacerTest {
         // A drop long after a resume is not flapping
         var calm = new DrawableWaitGate();
         now = gateFeed(calm, 1.0, P60, 0.004, 3, 0.020);
-        now = gateFeed(calm, now, P60, 0.004, 100, 0.002);
+        now = gateFeed(calm, now, P60, 0.004, 60 + 100, 0.002);
         now = gateFeed(calm, now, P60, 0.004, 3, 0.020);
-        check(!calm.waitFirst && calm.backoff == 0, 'a drop more than 1 s after the resume does not double');
+        check(!calm.waitFirst && calm.drops == 2 && calm.backoff == 0, 'a drop more than 1 s after the resume does not double');
 
         // backoffCap setting
         var capped = new DrawableWaitGate();
+        capped.fastFrames = 8;
         capped.backoffCap = 0.5;
         now = 1.0;
         for (cycle in 0...6) {
@@ -552,6 +810,176 @@ class FramePacerTest {
             while (!capped.waitFirst) now = gateFeed(capped, now, P60, 0.004, 1, 0.002);
         }
         check(capped.requiredRun(P60) == 30, 'backoffCap 0.5 s: 30 frames at 60 Hz: ' + capped.requiredRun(P60));
+
+    }
+
+    static function testGateWindow() {
+
+        // Slow frames that are never two in a row: the third within 120 frames drops
+        var gate = new DrawableWaitGate();
+        var now = 1.0;
+        var droppedAt = -1;
+        for (i in 0...300) {
+            now = gateFeed(gate, now, P60, 0.004, 1, i % 30 == 0 ? 0.030 : 0.002);
+            if (!gate.waitFirst && droppedAt < 0) droppedAt = i;
+        }
+        check(droppedAt == 60, 'a slow frame every 30 frames: dropped at the third: ' + droppedAt);
+        check(gate.drops == 1 && gate.resumes == 0, 'and not resumed while they go on: ' + gate.drops + ' drops, ' + gate.resumes + ' resumes');
+
+        // Two in any 120 frames are not enough
+        var rare = new DrawableWaitGate();
+        now = 1.0;
+        for (i in 0...3000) now = gateFeed(rare, now, P60, 0.004, 1, i % 61 == 0 ? 0.030 : 0.002);
+        check(rare.waitFirst && rare.drops == 0, 'a slow frame every 61 frames never drops');
+
+        // The window starts again when waiting first resumes: the frames from before the drop do not count
+        var again = new DrawableWaitGate();
+        now = gateFeed(again, 1.0, P60, 0.004, 3, 0.020);
+        now = gateFeed(again, now, P60, 0.004, 60, 0.002);
+        check(again.waitFirst, 'resumed');
+        now = gateFeed(again, now, P60, 0.004, 2, 0.020);
+        check(again.waitFirst, 'two slow frames after a resume do not drop');
+
+    }
+
+    static function testGateBackoffHeldWhileDropped() {
+
+        // Dropped twice in a row less than a second after a resume: the run needed is at its cap
+        var gate = new DrawableWaitGate();
+        var now = 1.0;
+        for (cycle in 0...3) {
+            now = gateFeed(gate, now, P60, 0.004, 3, 0.020);
+            if (cycle < 2) while (!gate.waitFirst) now = gateFeed(gate, now, P60, 0.004, 1, 0.002);
+        }
+        check(!gate.waitFirst && gate.requiredRun(P60) == 120, 'run needed at its cap: ' + gate.requiredRun(P60));
+        // A minute without waiting first, frames close to the deadline: nothing is forgotten
+        now = gateFeed(gate, now, P60, 0.004, 3600, 0.012);
+        check(!gate.waitFirst && gate.requiredRun(P60) == 120, 'the backoff does not go down while frames do not wait first: ' + gate.requiredRun(P60));
+        now = gateFeed(gate, now, P60, 0.004, 119, 0.002);
+        check(!gate.waitFirst, '119 calm frames do not resume');
+        now = gateFeed(gate, now, P60, 0.004, 1, 0.002);
+        check(gate.waitFirst, '120 do');
+        // It goes down while waiting first holds
+        now = gateFeed(gate, now, P60, 0.004, 310, 0.002);
+        check(gate.requiredRun(P60) == 60 && gate.backoff == 0, 'back to 60 after 5 s of waiting first: ' + gate.requiredRun(P60));
+
+    }
+
+    static function testWorkNearTheDeadline() {
+
+        // Recorded: an editor playing an animation, 8 to 14 ms of work per frame at 60 Hz,
+        // one frame in ten over 11.4 ms. The compositor of the model needs 4.5 ms, which
+        // makes a frame that waited first miss its vsync from 12.2 ms of work (measured:
+        // half of them miss at 12.4 ms)
+        var works = FramePacerRecorded.ANIMATION_WORKS;
+        var sim = new Sim(P60);
+        sim.lead = 0.0045;
+        sim.run(120, (_) -> 0.002);
+        var before = sim.skipped;
+        check(before == 0, 'near the deadline: no vsync skipped with 2 ms frames');
+        var droppedAt = -1;
+        var skippedBeforeDrop = 0;
+        // 40 seconds: the recording four times
+        for (i in 0...4 * works.length) {
+            sim.run(1, (_) -> works[i % works.length]);
+            if (!sim.gate.waitFirst && droppedAt < 0) {
+                droppedAt = i + 1;
+                skippedBeforeDrop = sim.skipped - before;
+            }
+        }
+        var skipped = sim.skipped - before;
+        check(droppedAt > 0 && droppedAt <= 120, 'near the deadline: wait first dropped within 2 s: frame ' + droppedAt);
+        check(sim.gate.drops == 1 && sim.gate.resumes == 0, 'near the deadline: dropped once and for all: ' + sim.gate.drops + ' drops, ' + sim.gate.resumes + ' resumes');
+        // (the three frames that drop, and the first heavy frame, paced on the 2 ms frames before it)
+        check(skippedBeforeDrop <= 4, 'near the deadline: at most four vsyncs skipped before the drop: ' + skippedBeforeDrop);
+        check(skipped - skippedBeforeDrop <= 2, 'near the deadline: next to none skipped once dropped: ' + (skipped - skippedBeforeDrop) + ' in ' + (4 * works.length) + ' frames');
+
+        // The same frames made to wait first all along skip a vsync every few dozen frames
+        var forced = new Sim(P60);
+        forced.lead = 0.0045;
+        forced.gate.slowFrames = 1000000;
+        forced.run(120, (_) -> 0.002);
+        for (i in 0...4 * works.length) forced.run(1, (_) -> works[i % works.length]);
+        check(forced.skipped > 20 * (skipped > 0 ? skipped : 1), 'near the deadline: waiting first all along skips ' + forced.skipped + ' vsyncs');
+
+        // The rule before this one (three frames over the deadline in a row, eight within
+        // it to resume) kept waiting first on these frames
+        var old = new Sim(P60);
+        old.lead = 0.0045;
+        old.gate.window = 3;
+        old.gate.nearShare = 1.0;
+        old.gate.calmShare = 1.0;
+        old.gate.fastFrames = 8;
+        old.run(120, (_) -> 0.002);
+        var waitedFirst = 0;
+        for (i in 0...4 * works.length) {
+            old.run(1, (_) -> works[i % works.length]);
+            if (old.lastWaitedFirst) waitedFirst++;
+        }
+        check(old.skipped > 10 * (skipped > 0 ? skipped : 1), 'near the deadline: three in a row skipped ' + old.skipped + ' vsyncs');
+        trace('recorded animation frames (8 to 14 ms): ' + skipped + ' vsyncs skipped in ' + (4 * works.length) + ' frames, wait first dropped at frame ' + droppedAt
+            + ' (' + forced.skipped + ' when waiting first all along, ' + old.skipped + ' with three in a row, which waited first on ' + waitedFirst + ' frames)');
+
+        // The animation stops: light frames wait first again after a second
+        var back = -1;
+        for (i in 0...200) {
+            sim.run(1, (_) -> 0.003);
+            if (sim.lastWaitedFirst && back < 0) back = i + 1;
+        }
+        // (the last frames of the recording may be calm already)
+        check(back > 30 && back <= sim.gate.fastFrames + 1, 'near the deadline: wait first back ' + back + ' frames after the load went away');
+
+    }
+
+    static function testCodeWorkKeepsWaitingFirst() {
+
+        // Recorded: the same editor redrawing a code view, 3.5 ms per frame with a few
+        // frames of 9 to 13 ms. After the launch that learned half the period
+        var works = FramePacerRecorded.CODE_WORKS;
+        var sim = new Sim(P60);
+        sim.lead = 0.0045;
+        feedLaunch(sim.pacer);
+        sim.now = FramePacerRecorded.LAUNCH_RETURNS[FramePacerRecorded.LAUNCH_RETURNS.length - 1] + 0.3;
+        sim.run(60, (_) -> 0.0034);
+        check(near(sim.pacer.period, P60, 0.0001), 'code: period of the display: ' + ms(sim.pacer.period));
+        var misses = sim.pacer.misses;
+        var paced = sim.pacer.pacedFrames;
+        var skipped = sim.skipped;
+        var waitedFirst = 0;
+        for (i in 0...3 * works.length) {
+            sim.run(1, (_) -> works[i % works.length]);
+            if (sim.lastWaitedFirst) waitedFirst++;
+        }
+        check(sim.gate.drops == 0 && waitedFirst == 3 * works.length, 'code: every frame waits first: ' + waitedFirst + ' / ' + (3 * works.length));
+        // (a frame over 6.3 ms stops the pacing while it is in the window: 9 of them in the recording)
+        check(sim.pacer.pacedFrames - paced > 0.25 * 3 * works.length, 'code: frames are paced: ' + (sim.pacer.pacedFrames - paced));
+        check(sim.pacer.misses - misses <= 6 && sim.pacer.pacedMisses == 0, 'code: misses on the long frames only: ' + (sim.pacer.misses - misses));
+        trace('recorded code frames (3.5 ms): paced ' + (sim.pacer.pacedFrames - paced) + ' / ' + (3 * works.length) + ', misses ' + (sim.pacer.misses - misses)
+            + ', vsyncs skipped ' + (sim.skipped - skipped));
+
+    }
+
+    static function testNoFlappingAtTheLimit() {
+
+        // Calm for 70 frames, then three frames close to the deadline, for two minutes:
+        // each calm stretch is long enough to resume, each burst drops again
+        var sim = new Sim(P60);
+        sim.lead = 0.0045;
+        sim.run(120, (_) -> 0.002);
+        var drops:Array<Int> = [];
+        for (second in 0...120) {
+            var before = sim.gate.drops;
+            for (i in 0...60) {
+                var frame = second * 60 + i;
+                sim.run(1, (_) -> frame % 73 < 3 ? 0.0125 : 0.006);
+            }
+            drops.push(sim.gate.drops - before);
+        }
+        var late = 0;
+        for (second in 10...120) late += drops[second];
+        check(sim.gate.drops >= 2 && sim.gate.drops <= 3, 'at the limit: dropped ' + sim.gate.drops + ' times in two minutes');
+        check(late == 0, 'at the limit: settled in the fallback after the first seconds: ' + late + ' drops later');
+        check(!sim.gate.waitFirst && sim.gate.requiredRun(P60) == 120, 'at the limit: the run needed stays at its cap: ' + sim.gate.requiredRun(P60));
 
     }
 
@@ -708,6 +1136,9 @@ class Sim {
     /** Vsync at which the frame presented last is shown: its drawable is free again then. */
     var shownAt:Float = 0;
 
+    /** Vsyncs that showed no new frame between two frames shown (the image before stayed). */
+    public var skipped:Int = 0;
+
     var frame:Int = 0;
 
     var seed:Float = 7;
@@ -759,7 +1190,9 @@ class Sim {
                 now += w * 0.1;
             }
             // Present: shown at the first vsync that is at least `lead` away
+            var shownBefore = shownAt;
             shownAt = Math.fceil((now + lead) / period) * period;
+            if (shownBefore > 0) skipped += Math.round((shownAt - shownBefore) / period) - 1;
             pacer.frameDone(w, now);
             gate.frameDone(w, pacer.deadline(period), pacer.period > 0 ? pacer.period : period, now);
         }

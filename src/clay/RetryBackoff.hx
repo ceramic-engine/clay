@@ -7,7 +7,8 @@ package clay;
  *
  * `level` is the number of doublings to apply to whatever the owner waits for before a
  * retry. It goes up by one when a failure comes less than `FLAP_TIME` seconds after a retry
- * (once per retry), and down by one after each `CALM_TIME` seconds without a failure.
+ * (once per retry), and down by one after each `CALM_TIME` seconds without a failure
+ * (the owner can leave out of that time what it spends out of its best mode, with `hold`).
  *
  * Pure logic: times are given by the caller, in seconds.
  */
@@ -43,6 +44,16 @@ class RetryBackoff {
 
         if (lastRetry >= 0 && now - lastRetry < FLAP_TIME && canGrow) level++;
         lastRetry = -1;
+        calmSince = now;
+
+    }
+
+    /**
+     * To call instead of `update` while the owner is out of its best mode, when that time
+     * must not count as calm: the calm period starts again at `now`.
+     */
+    public function hold(now:Float):Void {
+
         calmSince = now;
 
     }
