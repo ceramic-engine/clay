@@ -41,8 +41,13 @@ class SoloudAudioBackend {
     /**
      * `true` if muted mode was requested, by the `CLAY_AUDIO_MUTED`
      * environment variable or the `clay_audio_muted` define.
+     *
+     * (Not reflective, like every function of this class: a function that
+     * a script could call would make the cppia host build generate script
+     * glue for the whole class, and the glue of `init()` does not compile
+     * with its native pointer. A cppia client cannot call it.)
      */
-    public static function mutedRequested():Bool {
+    @:unreflective public static function mutedRequested():Bool {
         #if clay_audio_muted
         return true;
         #else
@@ -54,8 +59,9 @@ class SoloudAudioBackend {
     /**
      * `true` if the audio device in use is the null device of miniaudio,
      * which plays nothing. Valid once `init()` has succeeded.
+     * (Not reflective, see `mutedRequested()`.)
      */
-    public static function muted():Bool {
+    @:unreflective public static function muted():Bool {
         #if (!soloud_use_miniaudio && soloud_use_sdl)
         return false;
         #else
