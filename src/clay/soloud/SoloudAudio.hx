@@ -41,6 +41,12 @@ class SoloudAudio extends clay.base.BaseAudio {
 
     var suspended:Bool = false;
 
+    /**
+     * `true` once the audio engine is initialized (it stays `true` while
+     * audio is suspended, unlike `active`)
+     */
+    var inited:Bool = false;
+
     var handleSeq:Int = 0;
 
     public var active(default, null):Bool = false;
@@ -82,6 +88,7 @@ class SoloudAudio extends clay.base.BaseAudio {
         var result = SoloudAudioBackend.init(soloud);
         if (result == 0) {
             active = true;
+            inited = true;
             // A muted backend (CLAY_AUDIO_MUTED, see SoloudAudioBackend) is
             // printed in every build, so that a run meant to be silent can
             // be checked from its output.
@@ -355,7 +362,7 @@ class SoloudAudio extends clay.base.BaseAudio {
      */
     public function setBusVolume(busIndex:Int, volume:Float):Void {
 
-        if (!enabled) return;
+        if (!enabled || !inited) return;
         if (busIndex < 0) return;
 
         final soloudBus = resolveBus(busIndex);
@@ -380,7 +387,7 @@ class SoloudAudio extends clay.base.BaseAudio {
      */
     public function destroyBus(busIndex:Int):Void {
 
-        if (!enabled) return;
+        if (!enabled || !inited) return;
         if (busIndex <= MASTER_BUS || busIndex >= bussesByIndex.length) return;
 
         final soloudBus = bussesByIndex[busIndex];
@@ -567,8 +574,12 @@ class SoloudAudio extends clay.base.BaseAudio {
         var sound = soundOf(handle);
         if (sound == null)
             return;
-        if (sound.state != PLAYING)
+        if (sound.state != PLAYING) {
+            // Paused by `suspend()`, and now asked to pause: it stays
+            // paused when audio resumes
+            if (suspended) suspendedHandles.remove(handle);
             return;
+        }
 
         Log.debug('Audio / pause handle=$handle, ' + sound.source.data.id);
 
@@ -587,6 +598,12 @@ class SoloudAudio extends clay.base.BaseAudio {
             return;
         if (sound.state != PAUSED)
             return;
+
+        if (suspended) {
+            // Nothing plays while audio is suspended: it resumes with the rest
+            if (suspendedHandles.indexOf(handle) == -1) suspendedHandles.push(handle);
+            return;
+        }
 
         Log.debug('Audio / unpause handle=$handle, ' + sound.source.data.id);
 
