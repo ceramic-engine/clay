@@ -29,12 +29,24 @@ class BackgroundQueue {
     var mutex:Mutex;
     #end
 
+    #if cpp
+    /**
+     * Released each time a function is scheduled: the background thread waits on it
+     * instead of sleeping, so a scheduled function starts at once and not at the next check.
+     * The wait still ends after `checkInterval`, as the sleep did.
+     */
+    var wake:sys.thread.Lock;
+    #end
+
     public function new(checkInterval:Float = 0.05) {
 
         this.checkInterval = checkInterval;
 
         #if (cpp || cs)
         mutex = new Mutex();
+        #if cpp
+        wake = new sys.thread.Lock();
+        #end
         runsInBackground = true;
         Runner.runInBackground(internalRunInBackground);
         #end
@@ -49,6 +61,9 @@ class BackgroundQueue {
         mutex.acquire();
         pending.push(fn);
         mutex.release();
+        #if cpp
+        wake.release();
+        #end
 
         #elseif ceramic
 
@@ -89,7 +104,12 @@ class BackgroundQueue {
             }
 
             if (shouldSleep) {
+                #if cpp
+                // Returns as soon as something is scheduled, or after the interval
+                wake.wait(checkInterval);
+                #else
                 Sys.sleep(checkInterval);
+                #end
             }
         }
 
@@ -104,6 +124,9 @@ class BackgroundQueue {
         mutex.acquire();
         stop = true;
         mutex.release();
+        #if cpp
+        wake.release();
+        #end
 
         #else
 

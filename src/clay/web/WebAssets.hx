@@ -77,6 +77,15 @@ class WebAssets extends BaseAssets {
 
         #end
 
+        #if !clay_web_no_worker_decode
+        if (async && decodesInWorker()) {
+            // An asynchronous load: the file is read without holding the main thread,
+            // and decoded in a worker. The pixels are the same as below
+            loadImageInWorker(path, ext, callback);
+            return null;
+        }
+        #end
+
         app.io.loadData(path, true, function(bytes) {
 
             if (bytes == null) {
@@ -99,6 +108,255 @@ class WebAssets extends BaseAssets {
         return null;
 
     }
+
+    #if !clay_web_no_worker_decode
+
+/// Decoding in a worker
+
+    /**
+     * Whether asynchronous image loads are decoded in a worker, away from the main thread
+     * (`loadImage` with `async`). A synchronous load never is.
+     *
+     * The worker gives the same pixels as the main thread does (`imageFromBytesUsingImageElement`):
+     * both let the browser decode the file, draw it on a 2D canvas and read the canvas back.
+     * That was compared, byte by byte, on the engine of Electron (Chromium), so it is on
+     * by default inside Electron only. Elsewhere `-D clay_web_worker_decode` turns it on,
+     * and `-D clay_web_no_worker_decode` removes it everywhere. It can also be set at run time.
+     */
+    public var workerDecode:Null<Bool> = null;
+
+    var decodeWorker:Dynamic = null;
+
+    var decodeWorkerFailed:Bool = false;
+
+    var decodeWorkerNextId:Int = 1;
+
+    var decodeWorkerPending:Map<Int, {done:(image:Image)->Void, fallback:()->Void}> = new Map();
+
+    /** The source of the worker: it answers each message with the pixels of one image. */
+    static var DECODE_WORKER_SOURCE:String = "
+        self.onmessage = function(event) {
+            var job = event.data;
+            var blob = new Blob([job.bytes], { type: job.mime });
+            createImageBitmap(blob).then(function(bitmap) {
+                var width = bitmap.width;
+                var height = bitmap.height;
+                var widthActual = job.pot ? nearestPowerOfTwo(width) : width;
+                var heightActual = job.pot ? nearestPowerOfTwo(height) : height;
+                var canvas = new OffscreenCanvas(widthActual, heightActual);
+                var context = canvas.getContext('2d');
+                context.clearRect(0, 0, widthActual, heightActual);
+                context.drawImage(bitmap, 0, 0, width, height);
+                bitmap.close();
+                var pixels = context.getImageData(0, 0, widthActual, heightActual).data;
+                self.postMessage({ id: job.id, width: width, height: height, widthActual: widthActual, heightActual: heightActual, pixels: pixels.buffer }, [pixels.buffer]);
+            }).catch(function(error) {
+                self.postMessage({ id: job.id, error: String(error) });
+            });
+        };
+        function nearestPowerOfTwo(value) {
+            value--;
+            value |= value >> 1;
+            value |= value >> 2;
+            value |= value >> 4;
+            value |= value >> 8;
+            value |= value >> 16;
+            value++;
+            return value;
+        }
+    ";
+
+    function decodesInWorker():Bool {
+
+        if (decodeWorkerFailed)
+            return false;
+
+        if (workerDecode != null)
+            return workerDecode;
+
+        #if clay_web_worker_decode
+        return true;
+        #else
+        // Inside Electron: the engine the pixels were compared on
+        return js.Syntax.code("(typeof process !== 'undefined' && process.versions != null && process.versions.electron != null)");
+        #end
+
+    }
+
+    /** The worker, created at the first image, or null where it cannot be. */
+    function bindDecodeWorker():Dynamic {
+
+        if (decodeWorker == null && !decodeWorkerFailed) {
+            try {
+                var supported:Bool = js.Syntax.code("(typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined' && typeof createImageBitmap !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined')");
+                if (!supported)
+                    throw 'not supported';
+                var url:String = js.Syntax.code("URL.createObjectURL(new Blob([{0}], { type: 'text/javascript' }))", DECODE_WORKER_SOURCE);
+                decodeWorker = js.Syntax.code("new Worker({0})", url);
+                decodeWorker.onmessage = function(event:Dynamic) {
+                    var data:Dynamic = event.data;
+                    var pending = decodeWorkerPending.get(data.id);
+                    if (pending == null)
+                        return;
+                    decodeWorkerPending.remove(data.id);
+                    if (data.error != null || data.pixels == null) {
+                        // What the worker could not decode is given to the main thread, as before
+                        pending.fallback();
+                        return;
+                    }
+                    var image:Image = {
+                        width: data.width,
+                        height: data.height,
+                        widthActual: data.widthActual,
+                        heightActual: data.heightActual,
+                        sourceBitsPerPixel: 4,
+                        bitsPerPixel: 4,
+                        pixels: new Uint8Array(data.pixels)
+                    };
+                    pending.done(image);
+                };
+                decodeWorker.onerror = function(event:Dynamic) {
+                    // The worker itself failed (it could not be started, for instance): everything
+                    // that waits for it, and every load from now on, goes through the main thread
+                    decodeWorkerFailed = true;
+                    var waiting = [for (pending in decodeWorkerPending) pending];
+                    decodeWorkerPending = new Map();
+                    for (pending in waiting)
+                        pending.fallback();
+                };
+            }
+            catch (e:Dynamic) {
+                decodeWorker = null;
+                decodeWorkerFailed = true;
+            }
+        }
+
+        return decodeWorker;
+
+    }
+
+    /**
+     * Decodes the bytes of an image file in the worker, and calls `done` with the image
+     * (padded to a power of two when `pot` is true, as `imageFromBytesUsingImageElement` does).
+     * `bytes` is given to the worker and is empty afterwards. When the worker is not available
+     * or fails on this file, `fallback` is called instead, with nothing decoded.
+     */
+    public function imageFromBytesInWorker(bytes:Uint8Array, ext:String, pot:Bool, done:(image:Image)->Void, fallback:()->Void):Void {
+
+        var worker = bindDecodeWorker();
+        if (worker == null) {
+            fallback();
+            return;
+        }
+
+        var id = decodeWorkerNextId++;
+        decodeWorkerPending.set(id, { done: done, fallback: fallback });
+        var mime = switch ext.toLowerCase() {
+            case 'jpg' | 'jpeg': 'image/jpeg';
+            case 'gif': 'image/gif';
+            case 'webp': 'image/webp';
+            case _: 'image/png';
+        }
+        try {
+            var buffer:js.lib.ArrayBuffer = (cast bytes : js.lib.Uint8Array).buffer;
+            js.Syntax.code("{0}.postMessage({ id: {1}, bytes: {2}, mime: {3}, pot: {4} }, [{2}])", worker, id, buffer, mime, pot && POT);
+        }
+        catch (e:Dynamic) {
+            decodeWorkerPending.remove(id);
+            fallback();
+        }
+
+    }
+
+    function loadImageInWorker(path:String, ext:String, callback:(image:Image)->Void):Void {
+
+        var finish = function(image:Image) {
+            if (callback != null) {
+                Immediate.push(() -> {
+                    callback(image);
+                });
+            }
+        };
+
+        readImageFile(path, function(bytes) {
+
+            if (bytes == null) {
+                finish(null);
+                return;
+            }
+
+            // (the bytes move to the worker: they are read again if it gives up)
+            imageFromBytesInWorker(bytes, ext, true, finish, function() {
+                // The main thread decodes it, as a load without a worker does
+                readImageFile(path, function(again) {
+                    if (again == null) {
+                        finish(null);
+                        return;
+                    }
+                    imageFromBytesUsingImageElement(again, ext, 4, finish);
+                });
+            });
+
+        });
+
+    }
+
+    /**
+     * Reads a file without holding the main thread, and calls `done` with its bytes in a buffer
+     * of their own (they can be given to a worker), or with null.
+     */
+    function readImageFile(path:String, done:(bytes:Uint8Array)->Void):Void {
+
+        #if clay_web_use_electron_fs
+        if (!StringTools.startsWith(path, 'http://') && !StringTools.startsWith(path, 'https://')) {
+            // The file system of the page itself when it has one (no message to the main process),
+            // else the one of the main process
+            var fs:Dynamic = null;
+            try {
+                fs = js.Syntax.code("(typeof require === 'function') ? require('fs') : null");
+            }
+            catch (e:Dynamic) {}
+            #if clay_web_use_electron_pngjs
+            if (fs == null) {
+                bindElectronPngjs();
+                if (electronRemote != null)
+                    fs = js.Syntax.code("{0}.require('fs')", electronRemote);
+            }
+            #end
+            if (fs != null) {
+                fs.readFile(path, function(err:Dynamic, result:Dynamic) {
+                    if (err != null || result == null) {
+                        Log.error('failed to read file at path $path: ' + err);
+                        done(null);
+                        return;
+                    }
+                    // Copy the data: a node buffer may share its memory with others
+                    var length:Int = result.length;
+                    var data = new Uint8Array(length);
+                    var copied = false;
+                    try {
+                        js.Syntax.code("{0}.set({1})", data, result);
+                        copied = true;
+                    }
+                    catch (e:Dynamic) {}
+                    if (!copied) {
+                        for (i in 0...length) {
+                            data[i] = js.Syntax.code("{0}[{1}]", result, i);
+                        }
+                    }
+                    done(data);
+                });
+                return;
+            }
+        }
+        #end
+
+        // (over the network, the bytes come in a buffer of their own already)
+        app.io.loadData(path, true, true, done);
+
+    }
+
+    #end
 
     #if clay_web_use_electron_pngjs
 
