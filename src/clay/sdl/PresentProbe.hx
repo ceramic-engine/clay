@@ -141,18 +141,7 @@ class PresentProbe {
     /** 1 while the main window is not shown yet (created hidden) or was hidden since. */
     public static inline final WINDOW_HIDDEN:Int = NOMINAL + 3;
 
-    /** Duration of the wait for the GPU before the swap of the main window (see `finishBeforeSwap`). */
-    public static inline final FINISH:Int = NOMINAL + 4;
-
-    public static inline final STRIDE:Int = NOMINAL + 5;
-
-    /**
-     * An experiment, off by default: the frame waits for the GPU to be done with its draw calls
-     * before it is presented (`glFinish`), and how long that took is recorded. It tells whether
-     * a frame that was presented late was held by the GPU. It changes what is measured: the
-     * work of the frame then includes that wait.
-     */
-    public static var finishBeforeSwap:Bool = false;
+    public static inline final STRIDE:Int = NOMINAL + 4;
 
     /** Frames committed so far. */
     public static var frames(default, null):Int = 0;
@@ -232,7 +221,6 @@ class PresentProbe {
         names.push('eventsEnd');
         names.push('tickEnd');
         names.push('hidden');
-        names.push('finish');
         return names.join(',');
     }
 
@@ -250,7 +238,7 @@ class PresentProbe {
                 buffer.add(value == 0 ? '0' : milli(value - origin));
             }
             else if (field == SLEEP_ASKED || field == SLEEP_REAL || field == WORK || field == CLEAR_TIME || field == PERIOD || field == NOMINAL || field == MARGIN
-                || field == WORST_WORK || field == FINISH || (field >= EXTRA_SETUP && field < CLEAR_WINDOW)) {
+                || field == WORST_WORK || (field >= EXTRA_SETUP && field < CLEAR_WINDOW)) {
                 buffer.add(milli(value));
             }
             else {
