@@ -2022,12 +2022,6 @@ class SDLRuntime extends clay.base.BaseRuntime {
         #if clay_native_unfocused_sync_objects
         }
         #end
-        #elseif clay_unfocused_gl_finish
-        if (!windowFocused) {
-            GL.finish();
-        }
-        #elseif clay_gl_finish
-        GL.finish();
         #end
 
     }
