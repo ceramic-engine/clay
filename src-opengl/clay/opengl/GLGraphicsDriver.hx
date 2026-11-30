@@ -419,6 +419,9 @@ void main() {
         #if cpp cpp.vm.Gc.exitGCFreeZone(); #end
         #if (clay_wait_drawable_first && clay_sdl)
         if (onScreen) screenClearTime += timestamp.Timestamp.now() - clearStart;
+        #if clay_present_probe
+        if (onScreen) clay.sdl.PresentProbe.cleared(timestamp.Timestamp.now() - clearStart);
+        #end
         #end
 
         if (withDepth) {

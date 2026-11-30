@@ -1963,6 +1963,12 @@ class SDLRuntime extends clay.base.BaseRuntime {
 
     public function windowSwap() {
 
+        #if android
+        // Paused: SDL has put the GL context aside, and lets one more frame run before
+        // it blocks the loop. There is no surface to present to.
+        if (mobileInBackground.load()) return;
+        #end
+
         // The swap can block in the driver until vsync, without ever
         // reaching a GC safe point: declare it GC-free so a collection
         // requested by another thread (e.g. a concurrent GC pause) never
@@ -1977,9 +1983,15 @@ class SDLRuntime extends clay.base.BaseRuntime {
         cpp.vm.Gc.exitGCFreeZone();
         #else
         var window = this.window;
+        #if clay_present_probe
+        PresentProbe.set(PresentProbe.MAIN_SWAP_START, Timestamp.now());
+        #end
         #if cpp cpp.vm.Gc.enterGCFreeZone(); #end
         SDL.GL_SwapWindow(window);
         #if cpp cpp.vm.Gc.exitGCFreeZone(); #end
+        #if clay_present_probe
+        PresentProbe.set(PresentProbe.MAIN_SWAP_END, Timestamp.now());
+        #end
         #end
 
         #if (clay_dwm_flush && windows)
@@ -2201,6 +2213,10 @@ class SDLRuntime extends clay.base.BaseRuntime {
         app.graphics.clearScreenForDrawable(color.r, color.g, color.b, color.a);
         var end = Timestamp.now();
         waitedDrawableFirst = true;
+        #if clay_present_probe
+        PresentProbe.set(PresentProbe.WAIT_START, start);
+        PresentProbe.set(PresentProbe.WAIT_END, end);
+        #end
 
         // The wait is expected to block from the second frame in a row that waits first
         // (the first one after an idle period finds its drawable free)
@@ -2214,6 +2230,9 @@ class SDLRuntime extends clay.base.BaseRuntime {
         }
 
         var until = framePacer.acquired(start, end);
+        #if clay_present_probe
+        PresentProbe.set(PresentProbe.PACE_UNTIL, until);
+        #end
         if (until > 0) {
             var remaining = until - Timestamp.now();
             if (remaining < 0.05) {
@@ -2227,6 +2246,10 @@ class SDLRuntime extends clay.base.BaseRuntime {
                     var asked = Timestamp.now() + sleepFor;
                     Sys.sleep(sleepFor);
                     var late = Timestamp.now() - asked;
+                    #if clay_present_probe
+                    PresentProbe.set(PresentProbe.SLEEP_ASKED, sleepFor);
+                    PresentProbe.set(PresentProbe.SLEEP_REAL, sleepFor + late);
+                    #end
                     if (late < 0) late = 0;
                     else if (late > PACING_SLEEP_LATENESS_MAX) late = PACING_SLEEP_LATENESS_MAX;
                     // Up at once, down slowly (a tenth of the gap per frame)
@@ -2237,6 +2260,43 @@ class SDLRuntime extends clay.base.BaseRuntime {
         }
 
     }
+
+    #if clay_present_probe
+    /** The frame is over: what the pacer and the gate believe, and the state of the windows. */
+    function commitPresentProbe(swapped:Bool):Void {
+
+        var pacer = framePacer;
+        var gate = drawableWaitGate;
+        PresentProbe.set(PresentProbe.WORK_START, frameWorkStart);
+        PresentProbe.set(PresentProbe.FRAME_END, lastFrameTime);
+        PresentProbe.flag(PresentProbe.SWAPPED, swapped);
+        PresentProbe.flag(PresentProbe.WAITED_FIRST, waitedDrawableFirst);
+        PresentProbe.set(PresentProbe.PERIOD, pacer.period);
+        PresentProbe.set(PresentProbe.NOMINAL, pacer.nominalPeriod);
+        PresentProbe.set(PresentProbe.LOCKED, pacer.locked);
+        PresentProbe.set(PresentProbe.MARGIN, pacer.margin);
+        PresentProbe.set(PresentProbe.WORST_WORK, pacer.worstWork);
+        PresentProbe.set(PresentProbe.MISSES, pacer.misses);
+        PresentProbe.set(PresentProbe.PACED_MISSES, pacer.pacedMisses);
+        PresentProbe.set(PresentProbe.BLOCKED_FRAMES, pacer.blockedFrames);
+        PresentProbe.set(PresentProbe.PACED_FRAMES, pacer.pacedFrames);
+        PresentProbe.flag(PresentProbe.PACER_OFF, pacer.offUntil > 0);
+        PresentProbe.flag(PresentProbe.GATE_ACTIVE, gate.active);
+        PresentProbe.flag(PresentProbe.GATE_DISABLED, gate.disabled);
+        PresentProbe.set(PresentProbe.GATE_DROPS, gate.drops);
+        PresentProbe.flag(PresentProbe.FOCUSED, windowFocused);
+        var occluded = app.windowOccluded ? 1 : 0;
+        #if ((mac || windows || linux) && !(ios || tvos || android))
+        for (i in 0...extraWindows.length) {
+            if (extraWindows[i].occluded) occluded |= 1 << (i + 1);
+        }
+        #end
+        PresentProbe.set(PresentProbe.OCCLUDED, occluded);
+        PresentProbe.currentWindow = 0;
+        PresentProbe.commit();
+
+    }
+    #end
 
     /** How late the pacing sleep woke up lately, in seconds: taken off the next sleeps. */
     var pacingSleepLateness:Float = 0.001;
@@ -2251,6 +2311,10 @@ class SDLRuntime extends clay.base.BaseRuntime {
         syncPacingConfig();
         var pacer = framePacer;
         var work = now - frameWorkStart - app.graphics.screenClearTime;
+        #if clay_present_probe
+        PresentProbe.set(PresentProbe.WORK, work);
+        PresentProbe.set(PresentProbe.CLEAR_TIME, app.graphics.screenClearTime);
+        #end
         if (!waitedDrawableFirst) pacer.interrupt();
         pacer.frameDone(work, now);
         var period = pacer.period > 0 ? pacer.period : refreshPeriod();
@@ -2371,7 +2435,13 @@ class SDLRuntime extends clay.base.BaseRuntime {
                 #if (mac && !ios)
                 if (wheelResampler != null) sampleWheel();
                 #end
+                #if clay_present_probe
+                PresentProbe.set(PresentProbe.EVENTS_END, Timestamp.now());
+                #end
                 app.emitTick(newTimestamp);
+                #if clay_present_probe
+                PresentProbe.set(PresentProbe.TICK_END, Timestamp.now());
+                #end
                 app.renderSkipped = false;
                 app.emitRender();
                 // The app drew nothing: nothing to present, and the loop goes idle
@@ -2408,6 +2478,9 @@ class SDLRuntime extends clay.base.BaseRuntime {
                 if (!mobileInBackground.load()) {
                 #end
                     if (doUpdate && !skipped) {
+                        #if clay_present_probe
+                        PresentProbe.set(PresentProbe.PRESENT_START, Timestamp.now());
+                        #end
                         #if ((mac || windows || linux) && !(ios || tvos || android))
                         // The windows made current during the frame, then the main one
                         if (extraWindows.length == 0 && !swapIntervalDirty || presentExtraWindows()) windowSwap();
@@ -2446,6 +2519,9 @@ class SDLRuntime extends clay.base.BaseRuntime {
                     framePacer.interrupt();
                     lastFrameWaitedFirst = false;
                 }
+                #if clay_present_probe
+                commitPresentProbe(swapped);
+                #end
                 waitedDrawableFirst = false;
                 #end
             }
@@ -2733,11 +2809,17 @@ class SDLRuntime extends clay.base.BaseRuntime {
                 currentExtraWindow = null;
                 SDL.GL_MakeCurrent(window, gl);
             }
+            #if clay_present_probe
+            PresentProbe.currentWindow = 0;
+            #end
             return;
         }
 
         final extra = extraWindowOf(windowId);
         if (extra == null) return;
+        #if clay_present_probe
+        PresentProbe.currentWindow = 1 + extraWindows.indexOf(extra);
+        #end
 
         extra.drawn = true;
         if (currentExtraWindow != extra) {
@@ -2783,10 +2865,19 @@ class SDLRuntime extends clay.base.BaseRuntime {
             if ((SDL.windowState(extra.window) & (SDL.WINDOW_STATE_HIDDEN | SDL.WINDOW_STATE_MINIMIZED)) != 0) continue;
             if (!mainShown && pacing == null) pacing = extra;
 
+            #if clay_present_probe
+            final probeStart = Timestamp.now();
+            #end
             SDL.GL_MakeCurrent(extra.window, gl);
             // After the context is made current: the interval is the one of what is current
             SDL.GL_SetSwapInterval(extra == pacing ? interval : 0);
+            #if clay_present_probe
+            final probeSetup = Timestamp.now();
+            #end
             swapSdlWindow(extra.window);
+            #if clay_present_probe
+            PresentProbe.extraSwapped(probeSetup - probeStart, Timestamp.now() - probeSetup);
+            #end
             presentedOne = true;
         }
 
@@ -2798,6 +2889,9 @@ class SDLRuntime extends clay.base.BaseRuntime {
             swapIntervalDirty = false;
             SDL.GL_SetSwapInterval(pacing == null ? interval : 0);
         }
+        #if clay_present_probe
+        PresentProbe.set(PresentProbe.EXTRA_END, Timestamp.now());
+        #end
 
         // While another window paces the frame, a main window that is hidden or minimized
         // is not presented either. Without such a window it is presented as it always was.
@@ -4218,11 +4312,21 @@ class SDLRuntime extends clay.base.BaseRuntime {
 
     #if (android || ios || tvos)
 
-    function handleSdlEventWatch(type:UInt32):Void {
+    /** The last background or foreground event given to the app (see `handleSdlEventWatch`). */
+    var lastBackgroundEvent:AppEventType = UNKNOWN;
 
+    /**
+     * Called by SDL from inside the call that tells it about the change of state (these
+     * events are never queued): on the main thread on iOS (a notification of the run loop,
+     * between two frames or while the loop pumps its events) and on Android (while the
+     * loop pumps its events, where SDL then blocks until the app is resumed).
+     */
+    function handleSdlEventWatch(eventType:UInt32):Void {
+
+        // (not named like the SDL event type: it would hide it, and every event would be UNKNOWN)
         var type:AppEventType = UNKNOWN;
 
-        switch (type) {
+        switch (eventType) {
             case SDL.SDL_EVENT_TERMINATING:
                 type = TERMINATING;
             case SDL.SDL_EVENT_LOW_MEMORY:
@@ -4237,6 +4341,15 @@ class SDLRuntime extends clay.base.BaseRuntime {
                 mobileInBackground.store(false);
             case SDL.SDL_EVENT_DID_ENTER_FOREGROUND:
                 type = DID_ENTER_FOREGROUND;
+            case _:
+        }
+
+        switch (type) {
+            case WILL_ENTER_BACKGROUND | DID_ENTER_BACKGROUND | WILL_ENTER_FOREGROUND | DID_ENTER_FOREGROUND:
+                // On iOS, SDL sends each of these twice in a row: once from its scene delegate
+                // and once from the application notification it observes
+                if (type == lastBackgroundEvent) return;
+                lastBackgroundEvent = type;
             case _:
         }
 
