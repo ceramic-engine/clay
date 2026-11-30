@@ -17,8 +17,51 @@ import soloud.Soloud;
  * This file is located in src-miniaudio and included via classpath for
  * standard desktop/mobile builds. Other platforms can provide
  * their own SoloudAudioBackend.hx to use different audio backends.
+ *
+ * Muted mode: when the environment variable `CLAY_AUDIO_MUTED` is set to
+ * anything but an empty string or `0` (or when the app is built with
+ * `-D clay_audio_muted`), the audio device is opened on the null backend of
+ * miniaudio. The mixer, the voices and the bus filters keep running on an
+ * audio thread at the pace of a real device, but no audio device of the
+ * system is opened, so no sound can come out. This is meant for tests and
+ * for machines that must stay silent:
+ *
+ *     CLAY_AUDIO_MUTED=1 ./MyApp
+ *
+ * `muted` tells afterwards whether the null device is the one in use.
  */
+@:cppFileCode('
+namespace SoLoud {
+    void miniaudio_use_null_device(bool aUseNullDevice);
+    bool miniaudio_is_null_device();
+}
+')
 class SoloudAudioBackend {
+
+    /**
+     * `true` if muted mode was requested, by the `CLAY_AUDIO_MUTED`
+     * environment variable or the `clay_audio_muted` define.
+     */
+    public static function mutedRequested():Bool {
+        #if clay_audio_muted
+        return true;
+        #else
+        final value = Sys.getEnv('CLAY_AUDIO_MUTED');
+        return value != null && value != '' && value != '0';
+        #end
+    }
+
+    /**
+     * `true` if the audio device in use is the null device of miniaudio,
+     * which plays nothing. Valid once `init()` has succeeded.
+     */
+    public static function muted():Bool {
+        #if (!soloud_use_miniaudio && soloud_use_sdl)
+        return false;
+        #else
+        return untyped __cpp__('SoLoud::miniaudio_is_null_device()');
+        #end
+    }
 
     /**
      * Initializes the SoLoud audio backend.
@@ -28,8 +71,15 @@ class SoloudAudioBackend {
      */
     @:unreflective public static function init(soloud:Soloud):Int {
         #if (!soloud_use_miniaudio && soloud_use_sdl)
+        if (mutedRequested()) {
+            // The SDL backend has no null device here: refuse to open a real
+            // one rather than play sound when silence was asked for.
+            return 7; // UNKNOWN_ERROR
+        }
         return soloud.init(0, SDL2, 0, 64, 2);
         #else
+        final useNullDevice = mutedRequested();
+        untyped __cpp__('SoLoud::miniaudio_use_null_device({0})', useNullDevice);
         return soloud.init(0, MINIAUDIO, 0, 0, 2);
         #end
     }

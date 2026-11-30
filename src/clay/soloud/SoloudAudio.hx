@@ -72,8 +72,17 @@ class SoloudAudio extends clay.base.BaseAudio {
 
         soloud = Soloud.create();
         var result = SoloudAudioBackend.init(soloud);
-        if (result == 0)
+        if (result == 0) {
             active = true;
+            // A muted backend (CLAY_AUDIO_MUTED, see SoloudAudioBackend) is
+            // printed in every build, so that a run meant to be silent can
+            // be checked from its output.
+            final backendName:String = soloud.getBackendString();
+            if (backendName.indexOf('muted') != -1)
+                Log.info('Audio / backend: ' + backendName);
+            else
+                Log.debug('Audio / backend: ' + backendName);
+        }
         else {
             var error:SoloudErrors = result;
             Log.error('Failed to init audio: ' + error);
