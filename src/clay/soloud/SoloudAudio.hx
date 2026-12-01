@@ -351,6 +351,11 @@ class SoloudAudio extends clay.base.BaseAudio {
                 soloudBus.soloudHandle = _master.play(untyped _bus);
                 soloud.setPanAbsolute(soloudBus.soloudHandle, 1.0, 1.0);
             }
+            // A bus only finds its own handle when a sound is played on it.
+            // Until then the engine takes it for 0, the bus handle of what
+            // plays straight on the engine: destroying a bus that never
+            // played anything would stop the master bus and every bus with it.
+            _bus.findBusHandle();
         }
         return soloudBus;
 
