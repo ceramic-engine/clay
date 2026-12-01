@@ -528,6 +528,63 @@ class SoloudAudio extends clay.base.BaseAudio {
 
     }
 
+    var masterMetered:Bool = false;
+
+    /**
+     * The level of a bus: the highest sample of the last block the engine
+     * mixed. For the master bus it is what leaves the engine, after its
+     * filters and its volume. For another bus it is what its sounds give
+     * together, before its filters, times its volume, at the scale of the
+     * output (see `busLevelScale()`): a bus with filters is better read
+     * where its filters end.
+     *
+     * The engine only keeps levels once they were asked for.
+     */
+    public function busLevel(busIndex:Int):Float {
+
+        if (!enabled || !inited) return 0.0;
+        if (busIndex < 0) return 0.0;
+
+        if (busIndex == MASTER_BUS) {
+            if (!masterMetered) {
+                masterMetered = true;
+                soloud.setVisualizationEnable(true);
+                return 0.0;
+            }
+            final left:Float = soloud.getApproximateVolume(0);
+            final right:Float = soloud.getApproximateVolume(1);
+            return left > right ? left : right;
+        }
+
+        if (busIndex >= bussesByIndex.length) return 0.0;
+        final soloudBus = bussesByIndex[busIndex];
+        if (soloudBus == null) return 0.0;
+
+        if (!soloudBus.metered) {
+            soloudBus.metered = true;
+            soloudBus.bus.setVisualizationEnable(true);
+            return 0.0;
+        }
+        final left:Float = soloudBus.bus.getApproximateVolume(0);
+        final right:Float = soloudBus.bus.getApproximateVolume(1);
+        return (left > right ? left : right) * soloudBus.volume * busLevelScale();
+
+    }
+
+    /**
+     * What the engine does to the sound of a bus between that bus and the
+     * output, with the master bus at full volume: the master bus is
+     * centered, which takes 3 dB off with the pan law of the engine, and the
+     * engine scales its output after clipping. Levels of busses are given
+     * with it, so that they compare with the level of the master bus.
+     */
+    public function busLevelScale():Float {
+
+        if (!enabled || !inited) return 1.0;
+        return 0.7071067811865476 * soloud.getPostClipScaler();
+
+    }
+
     public function getBusVolume(busIndex:Int):Float {
 
         if (busIndex < 0 || busIndex >= bussesByIndex.length) return 1.0;

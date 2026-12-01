@@ -18,6 +18,11 @@ class SoloudBus {
      */
     public var volume:Float = 1.0;
 
+    /**
+     * Whether the engine keeps the level of this bus (see `busLevel()`)
+     */
+    public var metered:Bool = false;
+
     public function new() {
         this.bus = Bus.create();
     }

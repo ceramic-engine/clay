@@ -816,6 +816,49 @@ class WebAudio extends clay.base.BaseAudio {
 
     }
 
+    var busAnalysers:Map<Int, js.html.audio.AnalyserNode> = new Map();
+
+    var analyserData:js.lib.Float32Array = null;
+
+    /**
+     * The level of a bus: the highest sample of what left it last, after
+     * its filters and its volume.
+     *
+     * A bus only gets something that reads its level once it was asked for.
+     */
+    public function busLevel(busIndex:Int):Float {
+
+        if (!enabled || context == null) return 0.0;
+        if (busIndex < 0) return 0.0;
+
+        var analyser = busAnalysers.get(busIndex);
+        if (analyser == null) {
+            final bus = busses.get(busIndex);
+            if (bus == null) return 0.0;
+            analyser = context.createAnalyser();
+            analyser.fftSize = 1024;
+            bus.outputNode.connect(analyser);
+            // A node is only processed when it leads to the destination
+            final silent = context.createGain();
+            silent.gain.value = 0;
+            analyser.connect(silent);
+            silent.connect(context.destination);
+            busAnalysers.set(busIndex, analyser);
+            return 0.0;
+        }
+
+        if (analyserData == null) analyserData = new js.lib.Float32Array(1024);
+        analyser.getFloatTimeDomainData(analyserData);
+        var peak = 0.0;
+        for (i in 0...1024) {
+            var value:Float = analyserData[i];
+            if (value < 0) value = -value;
+            if (value > peak) peak = value;
+        }
+        return peak;
+
+    }
+
     /**
      * Brings the volume of a sound to a value over a duration
      */
