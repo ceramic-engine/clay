@@ -4,6 +4,12 @@ import clay.buffers.Uint8Array;
 
 class PremultiplyAlpha {
 
+    // On cpp, these loops allocate nothing, so they would never reach a GC
+    // safe point by themselves: run on a background thread over a large
+    // image, they would hold back a collection, and with it every other
+    // thread, until they are done. They let the collector in every 16384
+    // pixels instead.
+
     public static function premultiplyAlpha(pixels:Uint8Array) {
 
         var count = pixels.length;
@@ -21,6 +27,10 @@ class PremultiplyAlpha {
             pixels[index+2] = Std.int(b*a);
 
             index += 4;
+
+            #if cpp
+            if ((index & 0xFFFF) == 0) cpp.vm.Gc.safePoint();
+            #end
 
         }
 
@@ -45,6 +55,10 @@ class PremultiplyAlpha {
             }
 
             index += 4;
+
+            #if cpp
+            if ((index & 0xFFFF) == 0) cpp.vm.Gc.safePoint();
+            #end
 
         }
 
