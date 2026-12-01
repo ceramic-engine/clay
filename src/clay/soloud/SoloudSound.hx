@@ -34,6 +34,18 @@ class SoloudSound {
 
     var busIndex:Int = -1;
 
+    /** Played from samples in memory: it can loop on a region and tell where it is, to the sample */
+    var region:Bool = false;
+
+    /** Start of the loop, in seconds */
+    var loopStart:Float = 0.0;
+
+    /** End of the loop, in seconds. 0: the end of the sound */
+    var loopEnd:Float = 0.0;
+
+    /** How many times the sound went back to the start of its loop, as last read */
+    var wraps:Int = 0;
+
     private function new() {
         //
     }
@@ -68,6 +80,10 @@ class SoloudSound {
         timeResumeAppTime = -1;
         timePause = -1;
         busIndex = -1;
+        region = false;
+        loopStart = 0.0;
+        loopEnd = 0.0;
+        wraps = 0;
         _pool.push(this);
 
     }

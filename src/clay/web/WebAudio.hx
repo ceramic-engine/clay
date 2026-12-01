@@ -53,6 +53,13 @@ private typedef WebSound = {
     timeResume: Float,
     timeResumeAppTime: Float,
     ?timePause: Float,
+
+    /** Start of the loop, in seconds */
+    loopStart: Float,
+    /** End of the loop, in seconds. 0: the end of the sound */
+    loopEnd: Float,
+    /** Where the sound ends, in seconds. 0: its own end */
+    endPosition: Float,
 }
 
 @:allow(clay.audio.AudioInstance)
@@ -111,19 +118,14 @@ class WebAudio extends clay.base.BaseAudio {
                 switch sound.state {
                     default:
                     case PLAYING:
-                        var time = switch sound.state {
-                            case PLAYING: sound.timeResume + (app.timestamp - sound.timeResumeAppTime) * sound.pitch;
-                            default: 0.0;
-                        }
-                        var duration = sound.source.getDuration();
-                        if (duration > 0) {
-                            if (time >= duration) {
-                                emitAudioEvent(END, handle);
-                                while (time >= duration) {
-                                    time -= duration;
-                                    sound.timeResumeAppTime += duration / sound.pitch;
-                                }
-                            }
+                        // Went back to the start of its loop: told, and the
+                        // position is counted from where it is now
+                        final time = linearPosition(sound);
+                        if (sound.mediaElem == null && time >= loopLimit(sound)) {
+                            final position = wrapPosition(sound, time);
+                            emitAudioEvent(END, handle);
+                            sound.timeResume = position;
+                            sound.timeResumeAppTime = clock();
                         }
                 }
             }
@@ -568,6 +570,273 @@ class WebAudio extends clay.base.BaseAudio {
         return bus.gainNode;
     }
 
+    /** How long before it is heard a batch is scheduled: the audio thread must get it in time */
+    static inline var BATCH_LEAD:Float = 0.03;
+
+    var batchDepth:Int = 0;
+
+    /** The time of the context everything asked in the current batch is scheduled at */
+    var batchTime:Float = 0.0;
+
+    /**
+     * Until `endBatch()`, what is asked (sounds started, paused, resumed,
+     * their volume or pitch changed) is scheduled at the same time of the
+     * audio context, a moment ahead: it is all heard from the same sample
+     * on. Sounds started in a batch start together.
+     */
+    public function beginBatch():Void {
+
+        if (context == null) return;
+        if (batchDepth == 0) batchTime = context.currentTime + BATCH_LEAD;
+        batchDepth++;
+
+    }
+
+    public function endBatch():Void {
+
+        if (batchDepth > 0) batchDepth--;
+
+    }
+
+    /**
+     * The time of the audio context, in seconds: the clock
+     * `playScheduled()` refers to.
+     */
+    public function time():Float {
+
+        return context != null ? context.currentTime : 0.0;
+
+    }
+
+    /**
+     * The time positions are counted from: the one of the audio context,
+     * or the one the current batch is scheduled at.
+     */
+    inline function clock():Float {
+
+        return batchDepth > 0 ? batchTime : (context != null ? context.currentTime : 0.0);
+
+    }
+
+    /** The `when` given to Web Audio: now, or the time of the current batch */
+    inline function when():Float {
+
+        return batchDepth > 0 ? batchTime : 0;
+
+    }
+
+    /** Where a playing sound would be if it never looped nor ended */
+    function linearPosition(sound:WebSound):Float {
+
+        var elapsed = clock() - sound.timeResumeAppTime;
+        // Scheduled, not started yet
+        if (elapsed < 0) elapsed = 0;
+        return sound.timeResume + elapsed * sound.pitch;
+
+    }
+
+    inline function loopEndOf(sound:WebSound):Float {
+
+        final duration = sound.source.getDuration();
+        return sound.loopEnd > 0 && sound.loopEnd < duration ? sound.loopEnd : duration;
+
+    }
+
+    /**
+     * The position a looping sound goes back from: the end of its loop if
+     * it was before it when its position was last set, its own end otherwise
+     */
+    function loopLimit(sound:WebSound):Float {
+
+        final duration = sound.source.getDuration();
+        if (duration <= 0) return Math.POSITIVE_INFINITY;
+        final loopEnd = loopEndOf(sound);
+        if (loopEnd <= sound.loopStart) return duration;
+        return sound.timeResume < loopEnd ? loopEnd : duration;
+
+    }
+
+    /** Brings a position that went past the end of the loop back into it */
+    function wrapPosition(sound:WebSound, time:Float):Float {
+
+        final duration = sound.source.getDuration();
+        if (duration <= 0) return time;
+
+        final loopEnd = loopEndOf(sound);
+        if (sound.loop && loopEnd > sound.loopStart) {
+            final limit = loopLimit(sound);
+            if (time >= limit) {
+                time = sound.loopStart + (time - limit) % (loopEnd - sound.loopStart);
+            }
+        }
+        else if (time > duration) {
+            time = duration;
+        }
+        return time;
+
+    }
+
+    /** Gives a buffer node the loop and the end of its sound */
+    function applyRegion(sound:WebSound):Void {
+
+        final node = sound.bufferNode;
+        if (node == null) return;
+
+        final duration = sound.source.getDuration();
+        final loopEnd = loopEndOf(sound);
+        if (loopEnd > sound.loopStart && (sound.loopStart > 0 || loopEnd < duration)) {
+            node.loopStart = sound.loopStart;
+            node.loopEnd = loopEnd;
+        }
+        else {
+            // The whole buffer
+            node.loopStart = 0;
+            node.loopEnd = 0;
+        }
+
+    }
+
+    /** Schedules the stop of a buffer node at the end position of its sound, if it has one */
+    function applyEnd(sound:WebSound):Void {
+
+        final node = sound.bufferNode;
+        if (node == null || sound.endPosition <= 0 || sound.pitch <= 0) return;
+        if (sound.endPosition >= sound.source.getDuration()) return;
+        if (sound.timeResume >= sound.endPosition) return;
+
+        // A loop that ends before takes the sound back: it never gets there
+        if (sound.loop && loopEndOf(sound) <= sound.endPosition && sound.timeResume < loopEndOf(sound)) return;
+
+        final start = sound.timeResumeAppTime;
+        node.stop(start + (sound.endPosition - sound.timeResume) / sound.pitch);
+
+    }
+
+    /**
+     * Plays a sound that starts at the given time of the audio context (see
+     * `time()`), to the sample, with its pan, pitch, position and looping
+     * set before it is heard. A time that is past starts the sound as soon
+     * as possible. A streamed sound starts right away.
+     */
+    public function playScheduled(source:AudioSource, volume:Float, pan:Float, pitch:Float, position:Float, loop:Bool, busIndex:Int, time:Float):AudioHandle {
+
+        var data:WebAudioData = cast source.data;
+        var handle = handleSeq;
+        var inst = source.instance(handle);
+
+        if (source.data.isStream) {
+            data.mediaElem.play();
+            data.mediaElem.volume = 1.0;
+            playInstance(handle, source, inst, data, null, volume, loop, busIndex);
+        }
+        else {
+            var start = when();
+            if (time > start && time > context.currentTime) start = time;
+            playInstance(handle, source, inst, data, playBuffer(data), volume, loop, busIndex, start, position > 0 ? position : 0, pitch, pan);
+        }
+
+        handleSeq++;
+
+        return handle;
+
+    }
+
+    /**
+     * Sets the part of a sound it loops on, in seconds. `end` <= 0 is the
+     * end of the sound. Only for sounds played from memory.
+     */
+    public function setLoopRegion(handle:AudioHandle, start:Float, end:Float):Void {
+
+        var sound = soundOf(handle);
+        if (sound == null || sound.mediaElem != null) return;
+
+        // Where the sound is with the loop it had until now
+        final position = positionOf(handle);
+
+        sound.loopStart = start > 0 ? start : 0.0;
+        sound.loopEnd = end > 0 ? end : 0.0;
+
+        switch sound.state {
+            case PAUSED:
+                sound.timePause = position;
+            case PLAYING:
+                sound.timeResume = position;
+                sound.timeResumeAppTime = clock();
+            default:
+        }
+
+        applyRegion(sound);
+
+    }
+
+    /**
+     * Makes a sound end when it reaches a position, in seconds. `end` <= 0
+     * is the end of the sound. Only for sounds played from memory.
+     */
+    public function setEndPosition(handle:AudioHandle, end:Float):Void {
+
+        var sound = soundOf(handle);
+        if (sound == null || sound.mediaElem != null) return;
+
+        final had = sound.endPosition > 0;
+        sound.endPosition = end > 0 ? end : 0.0;
+
+        if (sound.state != PLAYING || sound.bufferNode == null) return;
+
+        if (had) {
+            // A stop that is scheduled cannot be taken back: the sound goes on with a new node
+            final position = positionOf(handle);
+            sound.timeResume = position;
+            sound.timeResumeAppTime = clock();
+            sound.ignoreNextEnded++;
+            ignoreEndedSoundsTick0.push(sound);
+            stopBuffer(sound);
+            playBufferAgain(handle, sound, position);
+        }
+        else {
+            // Counted from where the sound is now
+            final position = positionOf(handle);
+            sound.timeResume = position;
+            sound.timeResumeAppTime = clock();
+            applyEnd(sound);
+        }
+
+    }
+
+    /**
+     * Brings the volume of a sound to a value over a duration
+     */
+    public function fadeVolume(handle:AudioHandle, volume:Float, duration:Float):Void {
+
+        var sound = soundOf(handle);
+        if (sound == null) return;
+
+        final gain = sound.gainNode.gain;
+        final start = batchDepth > 0 ? batchTime : context.currentTime;
+        gain.cancelScheduledValues(start);
+        gain.setValueAtTime(gain.value, start);
+        gain.linearRampToValueAtTime(volume, start + (duration > 0 ? duration : 0));
+
+    }
+
+    /**
+     * Brings the volume of a bus to a value over a duration
+     */
+    public function fadeBusVolume(busIndex:Int, volume:Float, duration:Float):Void {
+
+        if (!enabled) return;
+        if (busIndex < 0) return;
+        getBusGainNode(busIndex); // Creates the bus if needed
+        final bus = busses.get(busIndex);
+        bus.volume = volume;
+        final gain = bus.outputNode.gain;
+        final start = batchDepth > 0 ? batchTime : context.currentTime;
+        gain.cancelScheduledValues(start);
+        gain.setValueAtTime(gain.value, start);
+        gain.linearRampToValueAtTime(volume, start + (duration > 0 ? duration : 0));
+
+    }
+
     function playBuffer(data:WebAudioData):js.html.audio.AudioBufferSourceNode {
         var node = context.createBufferSource();
         node.buffer = data.buffer;
@@ -585,7 +854,10 @@ class WebAudio extends clay.base.BaseAudio {
         var busGain = getBusGainNode(sound.bus);
         sound.gainNode.connect(busGain);
 
-        sound.bufferNode.start(0, startTime);
+        applyRegion(sound);
+
+        sound.bufferNode.start(when(), startTime);
+        applyEnd(sound);
         sound.bufferNode.onended = function() {
             soundEnded(sound);
         };
@@ -599,8 +871,15 @@ class WebAudio extends clay.base.BaseAudio {
         bufferNode:js.html.audio.AudioBufferSourceNode,
         volume:Float,
         loop:Bool,
-        busIndex:Int = DEFAULT_BUS
+        busIndex:Int = DEFAULT_BUS,
+        startTime:Float = -1,
+        offset:Float = 0,
+        pitch:Float = 1,
+        panValue:Float = 0
     ) {
+        // When the sound starts: now, with the current batch, or at the time it was scheduled at
+        final start:Float = startTime >= 0 ? startTime : when();
+
         var gain = context.createGain();
         var pan = context.createPanner();
         var node: js.html.audio.AudioNode = null;
@@ -640,15 +919,27 @@ class WebAudio extends clay.base.BaseAudio {
 
             state      : PLAYING,
             loop       : loop,
-            pan        : 0,
-            pitch      : 1,
+            pan        : panValue,
+            pitch      : pitch,
 
             ignoreNextEnded : 0,
 
-            timeResumeAppTime : Runtime.timestamp(),
-            timeResume        : 0.0,
-            timePause         : null
+            timeResumeAppTime : (start > 0 ? start : clock()),
+            timeResume        : offset,
+            timePause         : null,
+
+            loopStart   : 0.0,
+            loopEnd     : 0.0,
+            endPosition : 0.0
         };
+
+        if (panValue != 0) {
+            pan.setPosition(
+                Math.cos((panValue-1) * HALF_PI),
+                0,
+                Math.sin((panValue+1) * HALF_PI)
+            );
+        }
 
         instances.set(handle, sound);
 
@@ -656,7 +947,8 @@ class WebAudio extends clay.base.BaseAudio {
         // when do you ever want to call play with paused as true?
 
         if (bufferNode != null) {
-            bufferNode.start(0);
+            if (pitch != 1) bufferNode.playbackRate.value = pitch;
+            bufferNode.start(start, offset);
             bufferNode.onended = () -> {
                 soundEnded(sound);
             };
@@ -715,6 +1007,16 @@ class WebAudio extends clay.base.BaseAudio {
     }
 
     function stopBuffer(sound:WebSound) {
+        if (batchDepth > 0) {
+            // With the rest of the batch: the node is left to play until then
+            final node = sound.bufferNode;
+            node.onended = () -> {
+                node.disconnect();
+            };
+            node.stop(batchTime);
+            sound.bufferNode = null;
+            return;
+        }
         sound.bufferNode.stop();
         sound.bufferNode.disconnect();
         sound.gainNode.disconnect();
@@ -753,7 +1055,7 @@ class WebAudio extends clay.base.BaseAudio {
         Log.debug('Audio / unpause handle=$handle, ' + sound.source.data.id);
 
         sound.timeResume = sound.timePause != null ? sound.timePause : 0;
-        sound.timeResumeAppTime = Runtime.timestamp();
+        sound.timeResumeAppTime = clock();
 
         if (sound.mediaNode == null) {
             playBufferAgain(handle, sound, sound.timePause);
@@ -770,7 +1072,7 @@ class WebAudio extends clay.base.BaseAudio {
             sound.ignoreNextEnded--;
             return;
         }
-        if (sound.state != PAUSED && (sound.state != PLAYING || positionOf(sound.handle) + 0.1 >= sound.source.getDuration())) {
+        if (sound.state != PAUSED && (sound.state != PLAYING || positionOf(sound.handle) + 0.1 >= (sound.endPosition > 0 && sound.endPosition < sound.source.getDuration() ? sound.endPosition : sound.source.getDuration()))) {
             if (sound.state == PLAYING && instances.get(sound.handle) == sound) {
                 // The sound reached its end by itself
                 emitAudioEvent(END, sound.handle);
@@ -838,7 +1140,14 @@ class WebAudio extends clay.base.BaseAudio {
 
         Log.debug('Audio / volume=$volume handle=$handle, ' + sound.source.data.id);
 
-        sound.gainNode.gain.value = volume;
+        if (batchDepth > 0) {
+            sound.gainNode.gain.setValueAtTime(volume, batchTime);
+        }
+        else {
+            // A fade that is running is replaced
+            sound.gainNode.gain.cancelScheduledValues(context.currentTime);
+            sound.gainNode.gain.value = volume;
+        }
     }
 
     public function pan(handle:AudioHandle, pan:Float):Void {
@@ -866,13 +1175,19 @@ class WebAudio extends clay.base.BaseAudio {
             var position = positionOf(handle);
             sound.pitch = pitch;
             if (sound.state == PLAYING) {
-                // Adjust timeResumeAppTime so that it matches the new pitch
-                sound.timeResumeAppTime = sound.timeResume + Runtime.timestamp() - (position / sound.pitch);
+                // The position is counted from here on at the new pitch
+                sound.timeResume = position;
+                sound.timeResumeAppTime = clock();
             }
         }
 
         if (sound.bufferNode != null) {
-            sound.bufferNode.playbackRate.value = pitch;
+            if (batchDepth > 0) {
+                sound.bufferNode.playbackRate.setValueAtTime(pitch, batchTime);
+            }
+            else {
+                sound.bufferNode.playbackRate.value = pitch;
+            }
         }
         else if (sound.mediaNode != null) {
             // Pitch not supported on streamed sounds
@@ -890,7 +1205,7 @@ class WebAudio extends clay.base.BaseAudio {
         }
         else {
             sound.timeResume = time;
-            sound.timeResumeAppTime = Runtime.timestamp();
+            sound.timeResumeAppTime = clock();
 
             if (sound.bufferNode != null) {
                 sound.ignoreNextEnded++;
@@ -934,19 +1249,12 @@ class WebAudio extends clay.base.BaseAudio {
                 case INVALID | STOPPED:
                     return 0.0;
                 case PLAYING | PAUSED:
-                    var time = switch sound.state {
-                        case PAUSED: sound.timePause;
-                        case PLAYING: sound.timeResume + (Runtime.timestamp() - sound.timeResumeAppTime) * sound.pitch;
-                        default: 0.0;
-                    }
-                    var duration = sound.source.getDuration();
-                    if (duration > 0) {
-                        if (sound.loop) {
-                            time = time % duration;
-                        }
-                        else if (time > duration) {
-                            time = duration;
-                        }
+                    if (sound.state == PAUSED) return sound.timePause;
+                    var time = wrapPosition(sound, linearPosition(sound));
+                    // A sound with an end position stops there
+                    if (sound.endPosition > 0 && sound.timeResume < sound.endPosition && time > sound.endPosition
+                        && !(sound.loop && loopEndOf(sound) <= sound.endPosition && sound.timeResume < loopEndOf(sound))) {
+                        time = sound.endPosition;
                     }
                     return time;
             }
@@ -997,7 +1305,7 @@ class WebAudio extends clay.base.BaseAudio {
                     sound.timePause = position;
                 case PLAYING:
                     sound.timeResume = position;
-                    sound.timeResumeAppTime = Runtime.timestamp();
+                    sound.timeResumeAppTime = clock();
                 default:
             }
         }

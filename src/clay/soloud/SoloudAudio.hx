@@ -12,6 +12,7 @@ import clay.audio.AudioState;
 import clay.buffers.Float32Array;
 import clay.buffers.Uint8Array;
 import haxe.io.Path;
+import soloud.RegionWav;
 import soloud.Soloud;
 import soloud.Wav;
 import soloud.WavStream;
@@ -145,7 +146,17 @@ class SoloudAudio extends clay.base.BaseAudio {
             var handle = handles[i];
             #end
             var sound = soundOf(handle);
-            if (sound.loop) {
+            if (sound.loop && sound.region) {
+                if (sound.state == PLAYING) {
+                    // The voice counts each time it goes back to the start of its loop
+                    final wraps = Soloud.regionWraps(soloud, sound.soloudHandle);
+                    if (wraps > sound.wraps) {
+                        sound.wraps = wraps;
+                        emitAudioEvent(END, handle);
+                    }
+                }
+            }
+            else if (sound.loop) {
                 switch sound.state {
                     default:
                     case PLAYING:
@@ -279,7 +290,134 @@ class SoloudAudio extends clay.base.BaseAudio {
 
     }
 
-    function _play(source:AudioSource, volume:Float, paused:Bool, loop:Bool, busIndex:Int):AudioHandle {
+    /**
+     * Until `endBatch()`, the engine mixes nothing: what is asked in between
+     * (sounds started, paused, resumed, their volume, pitch or pan changed)
+     * is heard from the same block on. Sounds started in a batch start on
+     * the same sample. Keep a batch short: the audio thread waits for it.
+     */
+    public function beginBatch():Void {
+
+        if (!enabled || !inited) return;
+        Soloud.batchBegin(soloud);
+
+    }
+
+    public function endBatch():Void {
+
+        if (!enabled || !inited) return;
+        Soloud.batchEnd(soloud);
+
+    }
+
+    /**
+     * The time of the audio engine, in seconds: the clock `playScheduled()`
+     * refers to. It moves forward by one block at a time.
+     */
+    public function time():Float {
+
+        if (!enabled || !inited) return 0.0;
+        return Soloud.engineTime(soloud);
+
+    }
+
+    /**
+     * Plays a sound that starts at the given time of the audio engine (see
+     * `time()`), to the sample, with its pan, pitch, position and looping
+     * set before its first sample is heard. A time that is past starts the
+     * sound as soon as possible. A streamed sound starts right away.
+     */
+    public function playScheduled(source:AudioSource, volume:Float, pan:Float, pitch:Float, position:Float, loop:Bool, busIndex:Int, time:Float):AudioHandle {
+
+        if (!enabled) return -1;
+
+        Soloud.batchBegin(soloud);
+
+        final handle = _play(source, volume, false, loop, busIndex, true);
+        final sound = soundOf(handle);
+        if (sound != null) {
+            if (pan != 0) this.pan(handle, pan);
+            if (pitch != 1) this.pitch(handle, pitch);
+            if (position != 0) this.position(handle, position);
+            if (sound.region) {
+                Soloud.startVoiceAt(soloud, sound.soloudHandle, time);
+            }
+            else {
+                soloud.setPause(sound.soloudHandle, false);
+            }
+        }
+
+        Soloud.batchEnd(soloud);
+
+        return handle;
+
+    }
+
+    /**
+     * Sets the part of a sound it loops on, in seconds. `end` <= 0 is the
+     * end of the sound. Only for sounds played from memory.
+     */
+    public function setLoopRegion(handle:AudioHandle, start:Float, end:Float):Void {
+
+        var sound = soundOf(handle);
+        if (sound == null) return;
+
+        sound.loopStart = start > 0 ? start : 0.0;
+        sound.loopEnd = end > 0 ? end : 0.0;
+
+        if (sound.region) {
+            Soloud.regionSetLoop(soloud, sound.soloudHandle, sound.loop, sound.loopStart, sound.loopEnd);
+        }
+
+    }
+
+    /**
+     * Makes a sound end when it reaches a position, in seconds. `end` <= 0
+     * is the end of the sound. Only for sounds played from memory.
+     */
+    public function setEndPosition(handle:AudioHandle, end:Float):Void {
+
+        var sound = soundOf(handle);
+        if (sound == null) return;
+
+        if (sound.region) {
+            Soloud.regionSetEnd(soloud, sound.soloudHandle, end);
+        }
+
+    }
+
+    /**
+     * Brings the volume of a sound to a value over a duration, by the engine
+     */
+    public function fadeVolume(handle:AudioHandle, volume:Float, duration:Float):Void {
+
+        var sound = soundOf(handle);
+        if (sound == null) return;
+
+        sound.volume = volume;
+        soloud.fadeVolume(sound.soloudHandle, volume * VOLUME_FACTOR, duration);
+
+    }
+
+    /**
+     * Brings the volume of a bus to a value over a duration, by the engine
+     */
+    public function fadeBusVolume(busIndex:Int, volume:Float, duration:Float):Void {
+
+        if (!enabled || !inited) return;
+        if (busIndex < 0) return;
+
+        final soloudBus = resolveBus(busIndex);
+        soloudBus.volume = volume;
+        soloud.fadeVolume(soloudBus.soloudHandle, volume, duration);
+
+    }
+
+    /**
+     * `held`: the voice is created paused and left so, without being told
+     * paused: who asked starts it (see `playScheduled()`).
+     */
+    function _play(source:AudioSource, volume:Float, paused:Bool, loop:Bool, busIndex:Int, held:Bool = false):AudioHandle {
 
         // Audio disabled by config: nothing to play on
         if (!enabled) return -1;
@@ -293,13 +431,20 @@ class SoloudAudio extends clay.base.BaseAudio {
         var bus = resolveBus(busIndex).bus;
 
         if (data.isStream) {
-            soloudHandle = bus.play(data.wavStream, volume * VOLUME_FACTOR, 0.0, paused);
+            soloudHandle = bus.play(data.wavStream, volume * VOLUME_FACTOR, 0.0, paused || held);
+            if (loop)
+                soloud.setLooping(soloudHandle, true);
         } else {
-            soloudHandle = bus.play(data.wav, volume * VOLUME_FACTOR, 0.0, paused);
+            if (data.regionWav == null) {
+                data.regionWav = RegionWav.create(data.wav);
+            }
+            // The voice and its looping reach the engine together
+            Soloud.batchBegin(soloud);
+            soloudHandle = bus.play(data.regionWav, volume * VOLUME_FACTOR, 0.0, paused || held);
+            if (loop)
+                Soloud.regionSetLoop(soloud, soloudHandle, true, 0.0, 0.0);
+            Soloud.batchEnd(soloud);
         }
-
-        if (loop)
-            soloud.setLooping(soloudHandle, true);
 
         var sound = SoloudSound.get();
         sound.source = source;
@@ -313,12 +458,13 @@ class SoloudAudio extends clay.base.BaseAudio {
         sound.timeResumeAppTime = Runtime.timestamp();
         sound.timePause = -1;
         sound.busIndex = busIndex;
+        sound.region = !data.isStream;
         instances.set(handle, sound);
         handles.push(handle);
 
         handleSeq++;
 
-        if (paused)
+        if (paused && !held)
             pause(handle);
 
         return handle;
@@ -547,7 +693,14 @@ class SoloudAudio extends clay.base.BaseAudio {
 
         Log.debug('Audio / position=$time handle=$handle, ' + sound.source.data.id);
 
-        if (sound.state == PAUSED) {
+        if (sound.region) {
+            // A sound played from memory moves at once and stays the same voice
+            if (sound.state == PAUSED) sound.timePause = time;
+            sound.timeResume = time;
+            sound.timeResumeAppTime = Runtime.timestamp();
+            soloud.seek(sound.soloudHandle, time);
+        }
+        else if (sound.state == PAUSED) {
             sound.timePause = time;
         }
         else {
@@ -627,6 +780,15 @@ class SoloudAudio extends clay.base.BaseAudio {
         var sound = soundOf(handle);
         if (sound == null) return 0.0;
 
+        if (sound.region && (sound.state == PLAYING || sound.state == PAUSED)) {
+            // Where the voice really is, loops included
+            final position:Float = Soloud.regionPosition(soloud, sound.soloudHandle);
+            if (position >= 0) {
+                final duration = sound.source.getDuration();
+                return duration > 0 && position > duration ? duration : position;
+            }
+        }
+
         switch sound.state {
             case INVALID | STOPPED:
                 return 0.0;
@@ -705,6 +867,12 @@ class SoloudAudio extends clay.base.BaseAudio {
         var sound = soundOf(handle);
         if (sound == null) return;
         if (sound.loop == loop) return;
+
+        if (sound.region) {
+            sound.loop = loop;
+            Soloud.regionSetLoop(soloud, sound.soloudHandle, loop, sound.loopStart, sound.loopEnd);
+            return;
+        }
 
         // The position before the change: a looping sound wraps it
         var position = positionOf(handle);
