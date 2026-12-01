@@ -46,6 +46,9 @@ class SoloudSound {
     /** How many times the sound went back to the start of its loop, as last read */
     var wraps:Int = 0;
 
+    /** The sound reached its end: the END event that is emitted is not one of its loops */
+    var over:Bool = false;
+
     private function new() {
         //
     }
@@ -84,6 +87,7 @@ class SoloudSound {
         loopStart = 0.0;
         loopEnd = 0.0;
         wraps = 0;
+        over = false;
         _pool.push(this);
 
     }

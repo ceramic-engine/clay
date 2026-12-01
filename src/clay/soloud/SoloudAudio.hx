@@ -146,7 +146,12 @@ class SoloudAudio extends clay.base.BaseAudio {
             var handle = handles[i];
             #end
             var sound = soundOf(handle);
-            if (sound.loop && sound.region) {
+            if (sound.region && sound.state == PLAYING && !soloud.isValidVoiceHandle(sound.soloudHandle)) {
+                // The engine dropped the voice: the sound reached its end,
+                // or its end position, which a sound that loops can have too
+                endedHandles.push(handle);
+            }
+            else if (sound.loop && sound.region) {
                 if (sound.state == PLAYING) {
                     // The voice counts each time it goes back to the start of its loop
                     final wraps = Soloud.regionWraps(soloud, sound.soloudHandle);
@@ -188,6 +193,7 @@ class SoloudAudio extends clay.base.BaseAudio {
             endedHandles.resize(endedHandles.length - 1);
             var sound = soundOf(handle);
             if (sound != null) {
+                sound.over = true;
                 emitAudioEvent(END, handle);
                 // A listener of the event may have stopped it already
                 if (soundOf(handle) == sound) {
@@ -847,6 +853,20 @@ class SoloudAudio extends clay.base.BaseAudio {
         if (sound == null) return INVALID;
 
         return sound.state;
+
+    }
+
+    /**
+     * Whether a sound reached its end. `true` while the END event of its
+     * end is emitted: the END event is also emitted each time a sound that
+     * loops starts over, and this is what tells the two apart.
+     */
+    public function isOver(handle:AudioHandle):Bool {
+
+        var sound = soundOf(handle);
+        if (sound == null) return false;
+
+        return sound.over;
 
     }
 

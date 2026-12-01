@@ -60,6 +60,8 @@ private typedef WebSound = {
     loopEnd: Float,
     /** Where the sound ends, in seconds. 0: its own end */
     endPosition: Float,
+    /** The sound reached its end: the END event that is emitted is not one of its loops */
+    over: Bool,
 }
 
 @:allow(clay.audio.AudioInstance)
@@ -124,8 +126,7 @@ class WebAudio extends clay.base.BaseAudio {
                         if (sound.mediaElem == null && time >= loopLimit(sound)) {
                             final position = wrapPosition(sound, time);
                             emitAudioEvent(END, handle);
-                            sound.timeResume = position;
-                            sound.timeResumeAppTime = clock();
+                            rebase(sound, position);
                         }
                 }
             }
@@ -625,6 +626,21 @@ class WebAudio extends clay.base.BaseAudio {
 
     }
 
+    /**
+     * Positions of a playing sound are counted from here on: its loop, its
+     * end or its pitch changed. A sound that is scheduled and did not start
+     * yet keeps the time it starts at: nothing of it was played.
+     */
+    inline function rebase(sound:WebSound, position:Float):Void {
+
+        final now = clock();
+        if (now >= sound.timeResumeAppTime) {
+            sound.timeResume = position;
+            sound.timeResumeAppTime = now;
+        }
+
+    }
+
     /** Where a playing sound would be if it never looped nor ended */
     function linearPosition(sound:WebSound):Float {
 
@@ -760,8 +776,7 @@ class WebAudio extends clay.base.BaseAudio {
             case PAUSED:
                 sound.timePause = position;
             case PLAYING:
-                sound.timeResume = position;
-                sound.timeResumeAppTime = clock();
+                rebase(sound, position);
             default:
         }
 
@@ -786,8 +801,7 @@ class WebAudio extends clay.base.BaseAudio {
         if (had) {
             // A stop that is scheduled cannot be taken back: the sound goes on with a new node
             final position = positionOf(handle);
-            sound.timeResume = position;
-            sound.timeResumeAppTime = clock();
+            rebase(sound, position);
             sound.ignoreNextEnded++;
             ignoreEndedSoundsTick0.push(sound);
             stopBuffer(sound);
@@ -796,8 +810,7 @@ class WebAudio extends clay.base.BaseAudio {
         else {
             // Counted from where the sound is now
             final position = positionOf(handle);
-            sound.timeResume = position;
-            sound.timeResumeAppTime = clock();
+            rebase(sound, position);
             applyEnd(sound);
         }
 
@@ -930,7 +943,8 @@ class WebAudio extends clay.base.BaseAudio {
 
             loopStart   : 0.0,
             loopEnd     : 0.0,
-            endPosition : 0.0
+            endPosition : 0.0,
+            over        : false
         };
 
         if (panValue != 0) {
@@ -1075,6 +1089,7 @@ class WebAudio extends clay.base.BaseAudio {
         if (sound.state != PAUSED && (sound.state != PLAYING || positionOf(sound.handle) + 0.1 >= (sound.endPosition > 0 && sound.endPosition < sound.source.getDuration() ? sound.endPosition : sound.source.getDuration()))) {
             if (sound.state == PLAYING && instances.get(sound.handle) == sound) {
                 // The sound reached its end by itself
+                sound.over = true;
                 emitAudioEvent(END, sound.handle);
             }
             // A listener of the event may have stopped it already
@@ -1176,8 +1191,7 @@ class WebAudio extends clay.base.BaseAudio {
             sound.pitch = pitch;
             if (sound.state == PLAYING) {
                 // The position is counted from here on at the new pitch
-                sound.timeResume = position;
-                sound.timeResumeAppTime = clock();
+                rebase(sound, position);
             }
         }
 
@@ -1273,6 +1287,18 @@ class WebAudio extends clay.base.BaseAudio {
         return sound.state;
     }
 
+    /**
+     * Whether a sound reached its end. `true` while the END event of its
+     * end is emitted: the END event is also emitted each time a sound that
+     * loops starts over, and this is what tells the two apart.
+     */
+    public function isOver(handle:AudioHandle):Bool {
+        var sound = soundOf(handle);
+        if (sound == null) return false;
+
+        return sound.over;
+    }
+
     public function loopOf(handle:AudioHandle):Bool {
         var sound = soundOf(handle);
         if (sound == null) return false;
@@ -1304,8 +1330,7 @@ class WebAudio extends clay.base.BaseAudio {
                 case PAUSED:
                     sound.timePause = position;
                 case PLAYING:
-                    sound.timeResume = position;
-                    sound.timeResumeAppTime = clock();
+                    rebase(sound, position);
                 default:
             }
         }
