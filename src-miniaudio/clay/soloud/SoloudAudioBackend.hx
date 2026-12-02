@@ -34,6 +34,7 @@ import soloud.Soloud;
 namespace SoLoud {
     void miniaudio_use_null_device(bool aUseNullDevice);
     bool miniaudio_is_null_device();
+    bool miniaudio_set_device_started(bool aStarted);
 }
 ')
 class SoloudAudioBackend {
@@ -66,6 +67,24 @@ class SoloudAudioBackend {
         return false;
         #else
         return untyped __cpp__('SoLoud::miniaudio_is_null_device()');
+        #end
+    }
+
+    /**
+     * Stops (`false`) or starts again (`true`) the audio device. Stopped, it
+     * no longer calls the mixer and its thread waits without waking up:
+     * voices keep their state and the clock of the engine stands still until
+     * it starts again. Returns whether the device is in the state asked for
+     * (`false` with the SDL backend, which cannot do it, and before `init()`).
+     * Never call it while the mixer is held (between `Soloud.batchBegin()`
+     * and `Soloud.batchEnd()`): stopping waits for the mixer to finish.
+     * (Not reflective, see `mutedRequested()`.)
+     */
+    @:unreflective public static function setDeviceStarted(started:Bool):Bool {
+        #if (!soloud_use_miniaudio && soloud_use_sdl)
+        return false;
+        #else
+        return untyped __cpp__('SoLoud::miniaudio_set_device_started({0})', started);
         #end
     }
 

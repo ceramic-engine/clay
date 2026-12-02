@@ -68,6 +68,29 @@ class SoloudAudio extends clay.base.BaseAudio {
 
     var endedHandles:Array<Int> = [];
 
+    /**
+     * Seconds without any sound playing before the audio device is stopped
+     * (default `-1`: never). Stopped, the device no longer calls the mixer
+     * and its thread waits without waking up, so an app at rest spends no
+     * processor time on audio. It starts again as soon as a sound plays,
+     * with the latency of the system to open its stream (a few milliseconds
+     * to tens of milliseconds): leave it at `-1` for a game whose sounds
+     * must start at once. While the device is stopped the clock of the
+     * engine (`time()`) stands still and bus levels read 0. Paused sounds
+     * do not keep the device running. With `suspend()`, the device is
+     * stopped at once. The tail of a bus filter (a reverb) still sounding
+     * after the last sound ended is cut if it lasts longer than the delay.
+     * Backends that cannot stop their device (SDL, a custom backend) ignore
+     * it.
+     */
+    public var idleStopDelay:Float = -1;
+
+    /** Whether the device was stopped (see `idleStopDelay`). */
+    public var deviceStopped(default, null):Bool = false;
+
+    /** When the last sound stopped playing (`Runtime.timestamp()`), -1 while one plays. */
+    var idleSince:Float = -1;
+
     override public function new(app:Clay) {
 
         super(app);
@@ -201,6 +224,72 @@ class SoloudAudio extends clay.base.BaseAudio {
                 }
             }
         }
+
+        if (inited) {
+            if (idleStopDelay < 0) {
+                if (deviceStopped) startDevice();
+            }
+            else if (!deviceStopped) {
+                if (anyPlaying()) {
+                    idleSince = -1;
+                }
+                else {
+                    final now = Runtime.timestamp();
+                    if (idleSince < 0) idleSince = now;
+                    else if (now - idleSince >= idleStopDelay) stopDevice();
+                }
+            }
+        }
+
+    }
+
+    /** Whether a sound plays (paused ones do not count). */
+    function anyPlaying():Bool {
+
+        for (i in 0...handles.length) {
+            #if cpp
+            var handle = cpp.NativeArray.unsafeGet(handles, i);
+            #else
+            var handle = handles[i];
+            #end
+            if (soundOf(handle).state == PLAYING) return true;
+        }
+        return false;
+
+    }
+
+    /**
+     * Stops the audio device (see `idleStopDelay`). Never called while the
+     * mixer is held by a batch: stopping waits for the mixer to finish.
+     */
+    function stopDevice():Void {
+
+        #if !soloud_custom_backend
+        if (SoloudAudioBackend.setDeviceStarted(false)) {
+            deviceStopped = true;
+            Log.debug('Audio / device stopped');
+        }
+        #end
+
+    }
+
+    /** Starts the audio device again, before a sound plays. */
+    inline function wake():Void {
+
+        if (deviceStopped) startDevice();
+
+    }
+
+    function startDevice():Void {
+
+        deviceStopped = false;
+        idleSince = -1;
+        #if !soloud_custom_backend
+        if (!SoloudAudioBackend.setDeviceStarted(true))
+            Log.error('Audio / failed to start the device again');
+        else
+            Log.debug('Audio / device started');
+        #end
 
     }
 
@@ -337,6 +426,7 @@ class SoloudAudio extends clay.base.BaseAudio {
 
         if (!enabled) return -1;
 
+        wake();
         Soloud.batchBegin(soloud);
 
         final handle = _play(source, volume, false, loop, busIndex, true);
@@ -433,6 +523,8 @@ class SoloudAudio extends clay.base.BaseAudio {
 
         var inst = source.instance(handle);
         var soloudHandle:Int = -1;
+
+        if (!paused || held) wake();
 
         var bus = resolveBus(busIndex).bus;
 
@@ -544,6 +636,8 @@ class SoloudAudio extends clay.base.BaseAudio {
 
         if (!enabled || !inited) return 0.0;
         if (busIndex < 0) return 0.0;
+        // Stopped, the device mixes nothing (the meters keep their last values)
+        if (deviceStopped) return 0.0;
 
         if (busIndex == MASTER_BUS) {
             if (!masterMetered) {
@@ -683,6 +777,9 @@ class SoloudAudio extends clay.base.BaseAudio {
                     suspendedHandles.push(handle);
             }
         }
+
+        // Nothing plays until `resume()`: the device can stop now
+        if (idleStopDelay >= 0 && inited && !deviceStopped) stopDevice();
 
     }
 
@@ -827,6 +924,8 @@ class SoloudAudio extends clay.base.BaseAudio {
         }
 
         Log.debug('Audio / unpause handle=$handle, ' + sound.source.data.id);
+
+        wake();
 
         sound.timeResume = sound.timePause >= 0 ? sound.timePause : 0;
         sound.timeResumeAppTime = Runtime.timestamp();
