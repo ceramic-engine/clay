@@ -3868,6 +3868,10 @@ private class DOMKeys {
             case dom_plus:          return KeyCode.PLUS;
             case dom_pipe:          return KeyCode.BACKSLASH; // pipe
             case dom_minus:         return KeyCode.MINUS;
+            // Chromium and Safari give these punctuation keys other codes than Firefox
+            case dom_minus_chromium:     return KeyCode.MINUS;
+            case dom_equals_chromium:    return KeyCode.EQUALS;
+            case dom_semicolon_chromium: return KeyCode.SEMICOLON;
             case dom_leftbrace:     return KeyCode.LEFTBRACKET; // {, same code as [ on native...
             case dom_rightbrace:    return KeyCode.RIGHTBRACKET; // }, same code as ] on native...
             case dom_tilde:         return KeyCode.BACKQUOTE; // tilde
@@ -3978,6 +3982,10 @@ private class DOMKeys {
     static inline var dom_audiomute      = 181;
     static inline var dom_volumedown     = 182;
     static inline var dom_volumeup       = 183;
+
+    static inline var dom_semicolon_chromium = 186;
+    static inline var dom_equals_chromium    = 187;
+    static inline var dom_minus_chromium     = 189;
 
     static inline var dom_comma          = 188;
     static inline var dom_period         = 190;
