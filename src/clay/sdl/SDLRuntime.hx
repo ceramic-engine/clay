@@ -1753,6 +1753,9 @@ class SDLRuntime extends clay.base.BaseRuntime {
     /** The files of the drop being received (between `SDL_EVENT_DROP_BEGIN` and `SDL_EVENT_DROP_COMPLETE`). */
     var droppedFiles:Array<String> = null;
 
+    /** The window files are dragged over (0: none), told to the app with `events.filesDragEnter` at their first position. */
+    var dragOverWindowId:Int = 0;
+
     /** The files handed to the app with no window by the events read so far (see `flushAppDroppedFiles`). */
     var appDroppedFiles:Array<String> = null;
 
@@ -1764,12 +1767,35 @@ class SDLRuntime extends clay.base.BaseRuntime {
      * the drop, which is when `events.filesDropped` gets them all. The
      * system hands several files over one by one, each as a drop of its
      * own: those are told together once the events at hand were read.
+     *
+     * While files are dragged over a window, SDL tells their position
+     * (`SDL_EVENT_DROP_POSITION`, after a `SDL_EVENT_DROP_BEGIN`): the
+     * first one is `events.filesDragEnter`, the next ones
+     * `events.filesDragMove`. A drop with files is told with its position
+     * (`events.filesDroppedAt`, then `events.filesDropped`); an end without
+     * files means they left the window (`events.filesDragLeave`).
      */
     function handleDropEvent(e:SDLEvent):Void {
 
         final type:Int = e.type;
         if (type == SDL.SDL_EVENT_DROP_BEGIN) {
             droppedFiles = [];
+        }
+        else if (type == SDL.SDL_EVENT_DROP_POSITION) {
+            final windowId:Int = Std.int(e.dropWindowID);
+            if (windowId != 0) {
+                final x = eventToPixels(e, e.dropX);
+                final y = eventToPixels(e, e.dropY);
+                app.throttle.markActive();
+                if (dragOverWindowId != windowId) {
+                    if (dragOverWindowId != 0) app.events.filesDragLeave(dragOverWindowId);
+                    dragOverWindowId = windowId;
+                    app.events.filesDragEnter(x, y, -1, windowId);
+                }
+                else {
+                    app.events.filesDragMove(x, y, windowId);
+                }
+            }
         }
         else if (type == SDL.SDL_EVENT_DROP_FILE) {
             final path = e.dropData;
@@ -1781,16 +1807,24 @@ class SDLRuntime extends clay.base.BaseRuntime {
         else if (type == SDL.SDL_EVENT_DROP_COMPLETE) {
             final paths = droppedFiles;
             droppedFiles = null;
+            final windowId:Int = Std.int(e.dropWindowID);
+            final dragged = dragOverWindowId;
+            if (windowId == dragged || windowId == 0) dragOverWindowId = 0;
             if (paths != null && paths.length > 0) {
-                final windowId:Int = Std.int(e.dropWindowID);
                 if (windowId == 0) {
                     if (appDroppedFiles == null) appDroppedFiles = paths;
                     else for (path in paths) appDroppedFiles.push(path);
                 }
                 else {
                     app.throttle.markActive();
+                    app.events.filesDroppedAt(paths.copy(), eventToPixels(e, e.dropX), eventToPixels(e, e.dropY), windowId);
                     app.events.filesDropped(paths, windowId);
                 }
+            }
+            else if (dragged != 0 && (windowId == dragged || windowId == 0)) {
+                // Nothing dropped: the files left the window
+                app.throttle.markActive();
+                app.events.filesDragLeave(dragged);
             }
         }
 
@@ -2396,7 +2430,7 @@ class SDLRuntime extends clay.base.BaseRuntime {
                 }
 
                 #if ((mac || windows || linux) && !(ios || tvos || android))
-                if (e.type == SDL.SDL_EVENT_DROP_FILE || e.type == SDL.SDL_EVENT_DROP_BEGIN || e.type == SDL.SDL_EVENT_DROP_COMPLETE) {
+                if (e.type == SDL.SDL_EVENT_DROP_FILE || e.type == SDL.SDL_EVENT_DROP_BEGIN || e.type == SDL.SDL_EVENT_DROP_COMPLETE || e.type == SDL.SDL_EVENT_DROP_POSITION) {
                     handleDropEvent(e);
                 }
                 #end

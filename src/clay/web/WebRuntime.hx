@@ -943,7 +943,7 @@ class WebRuntime extends clay.base.BaseRuntime {
         setupSystemTheme();
 
         // Files dropped on the page (inside Electron)
-        setupFileDrop(js.Browser.window, webWindowId);
+        setupFileDrop(js.Browser.window, webWindowId, ev -> translateMouseX(ev), ev -> translateMouseY(ev));
 
         // Key events
 
@@ -2428,8 +2428,16 @@ class WebRuntime extends clay.base.BaseRuntime {
      * Files dropped on a window of the page are given to the app with their
      * paths (`events.filesDropped`), which only Electron tells: in a browser
      * nothing is listened to, and a drop does what it did.
+     *
+     * While files are dragged over the window, the app is told when they
+     * enter it (`events.filesDragEnter`, with their count when the browser
+     * gives it during the drag, -1 otherwise), where they move
+     * (`events.filesDragMove`) and when they leave (`events.filesDragLeave`);
+     * a drop is told with its position (`events.filesDroppedAt`) before
+     * `events.filesDropped`. `x` and `y` give the position of an event in
+     * pixels, as for the mouse events of the window.
      */
-    function setupFileDrop(win:js.html.Window, windowId:Int):Void {
+    function setupFileDrop(win:js.html.Window, windowId:Int, x:(ev:js.html.MouseEvent) -> Int, y:(ev:js.html.MouseEvent) -> Int):Void {
 
         if (!electronWebUtilsResolved) {
             electronWebUtilsResolved = true;
@@ -2449,15 +2457,49 @@ class WebRuntime extends clay.base.BaseRuntime {
             return ev.dataTransfer != null && ev.dataTransfer.types != null && ev.dataTransfer.types.indexOf('Files') != -1;
         }
 
+        // Files are over the window, between their first `dragover` and a `dragleave` out of it or the drop
+        var over = false;
+
+        // How many files are dragged, when the browser tells it before the drop
+        inline function countOf(ev:js.html.DragEvent):Int {
+            var items = ev.dataTransfer.items;
+            var count = 0;
+            if (items != null) {
+                for (i in 0...items.length) {
+                    if (items[i].kind == 'file')
+                        count++;
+                }
+            }
+            return count > 0 ? count : -1;
+        }
+
         // (without this the drop is refused, or the window loads the file)
         win.addEventListener('dragover', function(ev:js.html.DragEvent) {
-            if (hasFiles(ev))
-                ev.preventDefault();
+            if (!hasFiles(ev))
+                return;
+            ev.preventDefault();
+            app.throttle.markActive();
+            if (!over) {
+                over = true;
+                app.events.filesDragEnter(x(ev), y(ev), countOf(ev), windowId);
+            }
+            else {
+                app.events.filesDragMove(x(ev), y(ev), windowId);
+            }
+        });
+        win.addEventListener('dragleave', function(ev:js.html.DragEvent) {
+            // (a drag that goes from an element of the page to another has where it goes; one that leaves the window has none)
+            if (!over || ev.relatedTarget != null)
+                return;
+            over = false;
+            app.throttle.markActive();
+            app.events.filesDragLeave(windowId);
         });
         win.addEventListener('drop', function(ev:js.html.DragEvent) {
             if (!hasFiles(ev))
                 return;
             ev.preventDefault();
+            over = false;
             var paths:Array<String> = [];
             var files = ev.dataTransfer.files;
             for (i in 0...files.length) {
@@ -2465,9 +2507,13 @@ class WebRuntime extends clay.base.BaseRuntime {
                 if (path != null && path != '')
                     paths.push(path);
             }
+            app.throttle.markActive();
             if (paths.length > 0) {
-                app.throttle.markActive();
+                app.events.filesDroppedAt(paths.copy(), x(ev), y(ev), windowId);
                 app.events.filesDropped(paths, windowId);
+            }
+            else {
+                app.events.filesDragLeave(windowId);
             }
         });
 
@@ -3112,7 +3158,7 @@ class WebRuntime extends clay.base.BaseRuntime {
         win.addEventListener('focus', _ -> refreshChildFocus(child));
         win.addEventListener('blur', _ -> refreshChildFocus(child));
 
-        setupFileDrop(win, child.id);
+        setupFileDrop(win, child.id, ev -> childMouseX(child, ev), ev -> childMouseY(child, ev));
 
         // The user closes the window: the app is told and decides (`destroyWindow()`),
         // as with a window of the system. The window stays until then.

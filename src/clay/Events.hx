@@ -89,6 +89,30 @@ class Events {
     public function filesDropped(paths:Array<String>, windowId:Int):Void {}
 
     /**
+     * Files dragged from outside the app entered a window (`windowId`): the
+     * pointer is at `x`, `y`, in pixels as for mouse events. `count` is how
+     * many files are dragged, or -1 when it is only known at the drop (SDL
+     * does not tell it, a browser may not). Then `filesDragMove` while they
+     * move over the window, and either `filesDragLeave`, or
+     * `filesDroppedAt` followed by `filesDropped` when they are dropped on it.
+     * Desktop only (and a web page inside Electron).
+     */
+    public function filesDragEnter(x:Int, y:Int, count:Int, windowId:Int):Void {}
+
+    /** Files dragged over a window moved: the pointer is at `x`, `y`, in pixels (see `filesDragEnter`). */
+    public function filesDragMove(x:Int, y:Int, windowId:Int):Void {}
+
+    /** Files dragged over a window left it, or their drag was cancelled, without a drop on it (see `filesDragEnter`). */
+    public function filesDragLeave(windowId:Int):Void {}
+
+    /**
+     * Files were dropped on a window at `x`, `y`, in pixels as for mouse
+     * events: told right before `filesDropped` gets the same paths. It ends
+     * the drag that `filesDragEnter` started, when there was one.
+     */
+    public function filesDroppedAt(paths:Array<String>, x:Int, y:Int, windowId:Int):Void {}
+
+    /**
      * The light or dark theme of the system changed (see
      * `runtime.isSystemThemeDark`).
      */

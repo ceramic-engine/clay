@@ -376,6 +376,19 @@ abstract SDLEvent(SDLEventPointer) {
         return untyped __cpp__("{0}.ptr->drop.windowID", this);
     }
 
+    /** Where the pointer is in the window of a drop event, in points (the last position told for a file or the end of a drop). */
+    @:keep
+    public var dropX(get, never):Float;
+    inline function get_dropX():Float {
+        return untyped __cpp__("{0}.ptr->drop.x", this);
+    }
+
+    @:keep
+    public var dropY(get, never):Float;
+    inline function get_dropY():Float {
+        return untyped __cpp__("{0}.ptr->drop.y", this);
+    }
+
     /** The file (or the text) of a drop event, copied: SDL frees its own string. `null` when the event has none. */
     @:keep
     public var dropData(get, never):String;
