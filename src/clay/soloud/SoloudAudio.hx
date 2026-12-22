@@ -1267,6 +1267,27 @@ class SoloudAudio extends clay.base.BaseAudio {
     }
     #end
 
+    /**
+     * Decodes a whole sound file. It can take more than 100 ms for a music, on any
+     * thread: the garbage collector must not wait for it.
+     */
+    @:unreflective static function loadFile(wav:Wav, path:String):Int {
+
+        var result:Int = 0;
+        untyped __cpp__('const char *file = {0}.utf8_str(); { ::hx::AutoGCFreeZone zone; {1} = {2}->load(file); }', path, result, wav);
+        return result;
+
+    }
+
+    /** The same for a streamed sound, whose file is opened and measured. */
+    @:unreflective static function loadStreamFile(wavStream:WavStream, path:String):Int {
+
+        var result:Int = 0;
+        untyped __cpp__('const char *file = {0}.utf8_str(); { ::hx::AutoGCFreeZone zone; {1} = {2}->load(file); }', path, result, wavStream);
+        return result;
+
+    }
+
     static function audioDataFromFile(app:Clay, path:String, isStream:Bool, format:AudioFormat):AudioData {
 
         var wav:Wav = untyped __cpp__('NULL');
@@ -1300,13 +1321,13 @@ class SoloudAudio extends clay.base.BaseAudio {
                     var bytes = app.io.loadData(path, true);
                     File.saveBytes(extractedPath, bytes.toBytes());
                 }
-                result = wavStream.load(extractedPath);
+                result = loadStreamFile(wavStream, extractedPath);
             }
             else {
-                result = wavStream.load(path);
+                result = loadStreamFile(wavStream, path);
             }
             #else
-            var result = wavStream.load(path);
+            var result = loadStreamFile(wavStream, path);
             #end
 
             if (result != 0) {
@@ -1336,10 +1357,10 @@ class SoloudAudio extends clay.base.BaseAudio {
                 result = wav.loadMem(untyped __cpp__('(unsigned char*)&{0}[0]', bytes.buffer), bytes.length, true, false);
             }
             else {
-                result = wav.load(path);
+                result = loadFile(wav, path);
             }
             #else
-            var result = wav.load(path);
+            var result = loadFile(wav, path);
             #end
 
             if (result != 0) {
