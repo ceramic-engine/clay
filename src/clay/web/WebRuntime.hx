@@ -117,6 +117,9 @@ class WebRuntime extends clay.base.BaseRuntime {
 
     var lastFrameTimestamp:Float = -1;
 
+    /** Evens the times of the animation frames (`config.runtime.evenFrameTimes`). */
+    var frameClock:FrameClock = new FrameClock();
+
     /**
      * A tick every this many animation frames, to update at the target rate (`config.updateRate`)
      * on a beat of the display. The divider found from the refresh period is taken once it has
@@ -362,6 +365,12 @@ class WebRuntime extends clay.base.BaseRuntime {
         if (t > 0) {
             var lead = newTimestamp - timestamp();
             frameClockLead = lead > 0 ? lead : 0;
+
+            // The times of the browser are a little off the pace of the display: the time
+            // that went by is counted in refresh periods instead (see `clay.FrameClock`)
+            var evenTimestamp = frameClock.next(newTimestamp);
+            if (app.config.runtime.evenFrameTimes)
+                newTimestamp = evenTimestamp;
         }
 
         // Throttled (`config.idleUpdateRate`, off by default): nothing to do in this frame
@@ -437,6 +446,14 @@ class WebRuntime extends clay.base.BaseRuntime {
                 drawnFramesInARow++;
             if (ticked)
                 throttleInterval = app.throttleInterval(newTimestamp, !app.renderSkipped);
+        }
+        else if (frameDivider > 1 && framesSinceTick > 0 && app.config.runtime.redrawBetweenUpdates) {
+            // A frame between two updates, at a target rate under the one of the display: the
+            // same image is drawn again, or the browser does not show the images of the
+            // updates evenly (see `WebConfig.redrawBetweenUpdates`). An app that draws on
+            // demand has nothing to draw here, and draws nothing
+            app.renderSkipped = false;
+            emitRender();
         }
 
         inFrame = false;
@@ -651,7 +668,11 @@ class WebRuntime extends clay.base.BaseRuntime {
 
         var updateRate = app.config.updateRate;
         if (updateRate > 0 && frameIntervalCount > 0) {
-            var candidate = Math.floor(updateRate / refreshPeriod() + 0.1);
+            // The period measured over many frames when there is one: the median of the last
+            // few intervals moves with the times of the browser, enough at 120 Hz to find one
+            // frame for each update instead of two, for a moment
+            var period = frameClock.period > 0 && app.config.runtime.evenFrameTimes ? frameClock.period : refreshPeriod();
+            var candidate = Math.floor(updateRate / period + 0.1);
             if (candidate < 1)
                 candidate = 1;
             if (candidate == frameDivider) {

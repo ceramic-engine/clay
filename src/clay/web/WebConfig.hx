@@ -31,6 +31,27 @@ class WebConfig {
      */
     var earlyTickOnInput:Bool = true;
 
+    /**
+     * Even frame times (default `true`). The times a browser gives for its animation frames can
+     * be a few milliseconds off the pace of the display, which makes motion shake although no
+     * frame is missed. The time that went by is then counted in refresh periods of the display:
+     * see `clay.FrameClock`. When `false`, the times are used as the browser gives them. Read
+     * at each frame.
+     */
+    var evenFrameTimes:Bool = true;
+
+    /**
+     * Draw again between two updates (default `true`). With a target update rate under the
+     * refresh rate of the display (60 updates per second on a 120 Hz display), only one
+     * animation frame out of two updates the app. A canvas drawn on one frame out of two is not
+     * shown evenly by the browser: measured in Chrome on a 120 Hz display of a Mac, more than a
+     * third of the images came a refresh early or late (8 ms, then 25 ms, instead of 17 ms
+     * twice). When the same image is drawn again on the frames in between, each one stays on
+     * screen for exactly two refreshes. When `false`, these frames draw nothing. Read at each
+     * frame.
+     */
+    var redrawBetweenUpdates:Bool = true;
+
     var preventDefaultKeys:Array<KeyCode> = [
         KeyCode.LEFT, KeyCode.RIGHT, KeyCode.UP, KeyCode.DOWN,
         KeyCode.BACKSPACE, KeyCode.TAB, KeyCode.DELETE, KeyCode.SPACE
